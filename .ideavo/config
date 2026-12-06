@@ -4,14 +4,16 @@
   "projectDependencies": [
     { "name": "Install Dependencies", "command": "npm install" }
   ],
-  "codeChecks": [],
+  "codeChecks": [
+    { "name": "Run Tests", "command": "npm test" }
+  ],
   "buildSteps": [
     { "name": "Build Project", "command": "npm run build" }
   ],
   "runStep": [
     {
       "name": "Run Dev Server",
-      "command": "npm run dev -- --port 4000",
+      "command": "PORT=4000 npm start",
       "port": "4000"
     }
   ],
@@ -19,7 +21,6 @@
   "cleanupFiles": [
     "node_modules",
     "dist",
-    "build",
     ".cache"
   ],
   "packageManager": "npm",

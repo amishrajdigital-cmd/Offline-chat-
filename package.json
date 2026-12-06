@@ -1,11 +1,16 @@
 {
-  "name": "offline-chat",
-  "version": "0.0.0",
+  "name": "raj-ai",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
+  "description": "RAJ AI — local-first, offline-capable AI assistant",
   "scripts": {
-    "dev": "node server.js",
-    "start": "node server.js",
-    "build": "node -e \"console.log('No build step required')\""
+    "dev": "RAJ_SERVE=src node server.js",
+    "start": "RAJ_SERVE=dist node server.js",
+    "build": "node scripts/build.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "engines": {
+    "node": ">=18"
   }
 }
