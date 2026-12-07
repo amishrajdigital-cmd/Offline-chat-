@@ -1,5 +1,7 @@
 import { el } from "../utils/helpers.js";
 import { iconEl } from "../utils/icons.js";
+import { isNativePlatform } from "../services/nativeBridge.js";
+import { getApiBase, setApiBase } from "../services/apiBase.js";
 
 function field(label, control, hint) {
   return el("div", { class: "field" }, [
@@ -74,6 +76,13 @@ export function Settings(app) {
   }
   localModelSelect.value = cfg.modelId || "";
 
+  const runtimeSelect = el("select", { attrs: { "aria-label": "Local inference engine" } }, [
+    el("option", { value: "auto", text: "Auto (native on Android, server on web)" }),
+    el("option", { value: "native", text: "Native — Android RajAINative plugin" }),
+    el("option", { value: "http", text: "HTTP — RAJ AI Node server" }),
+  ]);
+  runtimeSelect.value = cfg.runtime || "auto";
+
   const statusLine = el("div", {
     class: "hint",
     text: `Connection: ${state.providerStatus}`,
@@ -94,6 +103,7 @@ export function Settings(app) {
         modelId: localModelSelect.value,
         contextSize: state.localPrefs?.contextSize,
         threads: state.localPrefs?.threads,
+        runtime: runtimeSelect.value,
       });
       if (saved) statusLine.textContent = "Configuration saved.";
     },
@@ -122,6 +132,11 @@ export function Settings(app) {
         "Load a GGUF model in the Models tab. Local inference never falls back to the internet."
       ),
       field(
+        "Local inference engine",
+        runtimeSelect,
+        "Native uses the Android RajAINative plugin; HTTP uses the RAJ AI server. Native generation is not implemented yet."
+      ),
+      field(
         "Base URL",
         baseUrlInput,
         "Remote only. The chat completions endpoint root, e.g. https://api.openai.com/v1"
@@ -143,6 +158,38 @@ export function Settings(app) {
       statusLine,
     ])
   );
+
+  /* Android: backend URL for optional online AI / server mode */
+  if (isNativePlatform()) {
+    const apiBaseInput = el("input", {
+      type: "url",
+      placeholder: "https://your-raj-ai-server.example.com",
+      value: getApiBase(),
+    });
+    inner.append(
+      el("div", { class: "section" }, [
+        el("h3", { text: "Server (online mode)" }),
+        field(
+          "RAJ AI backend URL",
+          apiBaseInput,
+          "Optional. The Android WebView has no bundled server, so remote AI and HTTP local inference need a hosted RAJ AI backend. Leave empty for fully offline/native mode. Never enter API keys here."
+        ),
+        el("div", { class: "btn-row" }, [
+          el("button", {
+            class: "btn",
+            type: "button",
+            text: "Save server URL",
+            onClick: () => {
+              setApiBase(apiBaseInput.value);
+              statusLine.textContent = apiBaseInput.value
+                ? "Server URL saved. Reload to apply."
+                : "Server URL cleared.";
+            },
+          }),
+        ]),
+      ])
+    );
+  }
 
   /* Storage */
   const usageText = el("span", { class: "hint", text: "Calculating…" });

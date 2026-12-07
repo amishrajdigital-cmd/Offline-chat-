@@ -1,6 +1,7 @@
 import { el } from "../utils/helpers.js";
 import { formatBytes } from "../storage/settings.js";
 import { iconEl } from "../utils/icons.js";
+import { isNativePlatform } from "../services/nativeBridge.js";
 
 function badge(text, tone = "") {
   return el("span", { class: `badge ${tone}`.trim(), text });
@@ -168,7 +169,101 @@ function catalogCard(app, entry, installed, download) {
   return card;
 }
 
+function nativeModelManager(app) {
+  const state = app.state;
+  const engine = state.localEngine;
+  const native = state.nativeRuntime;
+  const wrap = el("div", { class: "panel-inner" });
+
+  wrap.append(
+    el("h2", { text: "Local AI (Android)" }),
+    el("p", {
+      class: "section-note",
+      text:
+        "On Android, local inference is delegated to the RajAINative Capacitor plugin. The plugin interface is registered, but llama.cpp is not integrated yet, so generation is unavailable. Responses are never simulated and never silently sent to the internet.",
+    })
+  );
+
+  const deviceSection = el("div", { class: "section" }, [el("h3", { text: "Device" })]);
+  if (!native) {
+    deviceSection.append(el("p", { class: "hint", text: "Reading native device info…" }));
+  } else {
+    const d = native.device || {};
+    const m = native.memory || {};
+    deviceSection.append(
+      el("div", { class: "kv-grid" }, [
+        el("span", { text: "Platform" }),
+        el("span", { text: `${native.platform}${native.native ? " (native)" : ""}` }),
+        el("span", { text: "Native plugin" }),
+        el("span", { text: native.pluginAvailable ? "registered" : "not registered" }),
+        el("span", { text: "Device" }),
+        el("span", { text: [d.manufacturer, d.model].filter(Boolean).join(" ") || "—" }),
+        el("span", { text: "Android" }),
+        el("span", { text: d.androidVersion ? `${d.androidVersion} (SDK ${d.sdkInt ?? "?"})` : "—" }),
+        el("span", { text: "CPU cores" }),
+        el("span", { text: d.cpuCores != null ? String(d.cpuCores) : "—" }),
+        el("span", { text: "ABIs" }),
+        el("span", { class: "mono", text: (d.abis || []).join(", ") || "—" }),
+        el("span", { text: "RAM" }),
+        el("span", {
+          text:
+            m.totalMb != null
+              ? `${m.freeMb ?? "?"} MB free / ${m.totalMb} MB total`
+              : "—",
+        }),
+      ])
+    );
+    if (native.error) deviceSection.append(el("p", { class: "model-issues", text: native.error }));
+  }
+  wrap.append(deviceSection);
+
+  const engineSection = el("div", { class: "section" }, [el("h3", { text: "Inference engine" })]);
+  if (!engine) {
+    engineSection.append(el("p", { class: "hint", text: "Checking native inference status…" }));
+  } else {
+    engineSection.append(
+      el("div", { class: "kv-grid" }, [
+        el("span", { text: "Engine" }),
+        el("span", { text: engine.engine || "native" }),
+        el("span", { text: "Runtime" }),
+        el("span", { text: engine.runtime || "unknown" }),
+        el("span", { text: "Status" }),
+        el("span", { text: engine.status || "idle" }),
+        el("span", { text: "Model" }),
+        el("span", { text: engine.modelId || "none loaded" }),
+      ])
+    );
+    if (engine.runtimeError || engine.error) {
+      engineSection.append(
+        el("p", { class: "model-issues", text: engine.runtimeError || engine.error })
+      );
+    }
+  }
+  engineSection.append(
+    el("p", {
+      class: "hint",
+      text:
+        "Next step (Phase 2): build llama.cpp for arm64-v8a/armeabi-v7a, implement RajAINativePlugin.loadModel/generateResponse via JNI, and stream tokens to this screen. Model download/import on Android is not wired up yet.",
+    }),
+    el("div", { class: "btn-row" }, [
+      el("button", {
+        class: "btn",
+        type: "button",
+        text: "Refresh",
+        onClick: async () => {
+          await app.refreshNativeRuntime();
+          await app.refreshLocalStatus({ rerender: true });
+        },
+      }),
+    ])
+  );
+  wrap.append(engineSection);
+
+  return wrap;
+}
+
 export function ModelManager(app) {
+  if (isNativePlatform()) return nativeModelManager(app);
   const state = app.state;
   const engine = state.localEngine;
   const wrap = el("div", { class: "panel-inner" });

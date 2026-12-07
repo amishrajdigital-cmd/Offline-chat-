@@ -1,3 +1,5 @@
+import { apiUrl } from "./apiBase.js";
+
 async function readJson(response) {
   const text = await response.text();
   try {
@@ -8,7 +10,7 @@ async function readJson(response) {
 }
 
 async function request(path, options = {}) {
-  const res = await fetch(path, options);
+  const res = await fetch(apiUrl(path), options);
   const data = await readJson(res);
   if (!res.ok) {
     const error = new Error(data.error || `Request failed (${res.status})`);
@@ -80,7 +82,7 @@ export function getLocalConfig() {
 }
 
 export async function importLocalModel(file) {
-  const res = await fetch(`/api/local/import?filename=${encodeURIComponent(file.name)}`, {
+  const res = await fetch(apiUrl(`/api/local/import?filename=${encodeURIComponent(file.name)}`), {
     method: "POST",
     headers: { "Content-Type": "application/octet-stream" },
     body: file,
@@ -114,7 +116,7 @@ export async function sendLocalChat({
   onToken,
   onStatus,
 }) {
-  const res = await fetch("/api/local/chat", {
+  const res = await fetch(apiUrl("/api/local/chat"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ messages, modelId, options }),

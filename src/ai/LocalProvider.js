@@ -1,10 +1,6 @@
 import { BaseProvider } from "./BaseProvider.js";
 import { AIError, CancelledError } from "./errors.js";
-import {
-  sendLocalChat,
-  getLocalStatus,
-  cancelLocalGeneration,
-} from "../services/localApi.js";
+import { createInferenceEngine } from "./inference/index.js";
 import { fileIdFromName } from "../utils/helpers.js";
 
 /**
@@ -19,6 +15,7 @@ export class LocalProvider extends BaseProvider {
     super({ ...config, provider: "local" });
     this.name = "local";
     this.controller = null;
+    this.engine = config.engine || createInferenceEngine(config);
   }
 
   get modelId() {
@@ -47,7 +44,7 @@ export class LocalProvider extends BaseProvider {
   }
 
   async generateResponse(messages) {
-    const { content } = await sendLocalChat({
+    const { content } = await this.engine.chat({
       messages: this.buildMessages(messages),
       modelId: this.modelId,
       options: { ...this.options(), stream: false },
@@ -65,7 +62,7 @@ export class LocalProvider extends BaseProvider {
     }
 
     try {
-      const result = await sendLocalChat({
+      const result = await this.engine.chat({
         messages: this.buildMessages(messages),
         modelId: this.modelId,
         options: this.options(),
@@ -90,7 +87,7 @@ export class LocalProvider extends BaseProvider {
 
   async checkConnection() {
     try {
-      const status = await getLocalStatus();
+      const status = await this.engine.getStatus();
       const loadedId = status.modelId;
       const selected = this.modelId;
       const loaded = status.status === "ready" || status.status === "generating";
@@ -139,6 +136,7 @@ export class LocalProvider extends BaseProvider {
       model: this.modelId || null,
       modelId: this.modelId || null,
       runtime: "llama.cpp",
+      engine: this.engine?.name || "http",
       contextSize: this.options().contextSize,
       threads: this.options().threads || null,
       streaming: true,
@@ -148,6 +146,6 @@ export class LocalProvider extends BaseProvider {
 
   cancelGeneration() {
     if (this.controller) this.controller.abort();
-    cancelLocalGeneration().catch(() => {});
+    Promise.resolve(this.engine?.cancel?.()).catch(() => {});
   }
 }

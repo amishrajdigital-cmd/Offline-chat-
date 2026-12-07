@@ -22,6 +22,7 @@ export const initialState = {
   },
   storagePersistent: true,
   localEngine: null,
+  nativeRuntime: null,
   localModels: [],
   localCatalog: [],
   download: null,

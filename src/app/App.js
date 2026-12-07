@@ -7,6 +7,12 @@ import { Settings } from "../components/Settings.js";
 import { ModelSelector } from "../components/ModelSelector.js";
 import { StatusIndicator } from "../components/StatusIndicator.js";
 import { AIManager } from "../ai/AIManager.js";
+import { createInferenceEngine } from "../ai/inference/index.js";
+import {
+  getNativeRuntimeInfo,
+  isNativePlatform,
+  onAppStateChange,
+} from "../services/nativeBridge.js";
 import { CancelledError } from "../ai/errors.js";
 import { initDatabase } from "../storage/database.js";
 import {
@@ -29,11 +35,8 @@ import {
   formatBytes,
 } from "../storage/settings.js";
 import {
-  getLocalStatus,
   listLocalModels,
   getLocalCatalog,
-  loadLocalModel as loadLocalModelApi,
-  unloadLocalModel as unloadLocalModelApi,
   deleteLocalModel as deleteLocalModelApi,
   startModelDownload,
   getDownloadProgress,
@@ -55,6 +58,7 @@ export class App {
   constructor(root) {
     this.root = root;
     this.ai = new AIManager({});
+    this.inference = null;
     this.router = createRouter({ onNavigate: (view) => this.handleRoute(view) });
     this.abortController = null;
     this.streamingMessageId = null;
@@ -82,7 +86,8 @@ export class App {
         autoLoad: Boolean(settings.localAutoLoad),
       },
     });
-    this.ai.setConfig(provider);
+    this.inference = createInferenceEngine(provider);
+    this.ai.setConfig({ ...provider, engine: this.inference });
 
     const persistent = await initDatabase();
     setState({ storagePersistent: persistent });
@@ -100,7 +105,17 @@ export class App {
 
     this.refreshProviderStatus();
     this.refreshLocalStatus();
-    this.loadLocalCatalog();
+    if (isNativePlatform()) {
+      this.refreshNativeRuntime();
+      this.nativeLifecycleOff = onAppStateChange((event) => {
+        if (event?.isActive) {
+          this.refreshNativeRuntime();
+          this.refreshLocalStatus();
+        }
+      });
+    } else {
+      this.loadLocalCatalog();
+    }
     logger.info("RAJ AI initialized.");
   }
 
@@ -115,7 +130,18 @@ export class App {
       contextSize: Number(settings.localContextSize) || 2048,
       threads: Number(settings.localThreads) || 2,
       maxTokens: Number(settings.localMaxTokens) || 512,
+      runtime: settings.localRuntime || "auto",
     };
+  }
+
+  async refreshNativeRuntime() {
+    try {
+      const info = await getNativeRuntimeInfo();
+      setState({ nativeRuntime: info });
+    } catch (err) {
+      setState({ nativeRuntime: { native: true, pluginAvailable: false, error: err?.message } });
+    }
+    this.renderMain(false);
   }
 
   /* ---------------------------------------------------------------------- */
@@ -635,6 +661,7 @@ export class App {
     if (saved.localContextSize !== undefined) next.contextSize = saved.localContextSize;
     if (saved.localThreads !== undefined) next.threads = saved.localThreads;
     if (saved.localMaxTokens !== undefined) next.maxTokens = saved.localMaxTokens;
+    if (saved.localRuntime !== undefined) next.runtime = saved.localRuntime;
 
     setState({
       provider: next,
@@ -644,7 +671,8 @@ export class App {
         autoLoad: saved.localAutoLoad ?? this.state.localPrefs.autoLoad,
       },
     });
-    this.ai.setConfig(next);
+    this.inference = createInferenceEngine(next);
+    this.ai.setConfig({ ...next, engine: this.inference });
     await this.refreshProviderStatus();
     this.toast("AI configuration saved.", "success");
     return next;
@@ -712,7 +740,7 @@ export class App {
 
   async refreshLocalStatus({ rerender = false } = {}) {
     try {
-      const status = await getLocalStatus();
+      const status = await this.inference.getStatus();
       setState({
         localEngine: status,
         modelLoading: status.status === "loading",
@@ -739,6 +767,7 @@ export class App {
   }
 
   async refreshLocalModels() {
+    if (isNativePlatform()) return;
     try {
       const { models } = await listLocalModels(this.state.localPrefs.contextSize);
       setState({ localModels: models });
@@ -753,7 +782,7 @@ export class App {
     this.refreshStatus();
     this.toast(`Loading ${id}…`);
     try {
-      await loadLocalModelApi({
+      await this.inference.loadModel({
         modelId: id,
         contextSize: prefs.contextSize,
         threads: prefs.threads,
@@ -773,7 +802,7 @@ export class App {
 
   async unloadLocalModel() {
     try {
-      await unloadLocalModelApi();
+      await this.inference.unloadModel();
       await this.refreshLocalStatus({ rerender: true });
       await this.refreshProviderStatus();
       this.toast("Model unloaded.");

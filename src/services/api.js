@@ -1,3 +1,5 @@
+import { apiUrl } from "./apiBase.js";
+
 const CONFIG_TIMEOUT = 5000;
 
 async function readJson(response) {
@@ -13,7 +15,7 @@ export async function getServerConfig() {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CONFIG_TIMEOUT);
   try {
-    const res = await fetch("/api/config", { signal: controller.signal });
+    const res = await fetch(apiUrl("/api/config"), { signal: controller.signal });
     if (!res.ok) throw new Error(`Config request failed (${res.status})`);
     return await res.json();
   } finally {
@@ -23,7 +25,7 @@ export async function getServerConfig() {
 
 export async function checkHealth() {
   try {
-    const res = await fetch("/api/health", { method: "GET" });
+    const res = await fetch(apiUrl("/api/health"), { method: "GET" });
     if (!res.ok) return { ok: false };
     return { ok: true, ...(await res.json()) };
   } catch {
@@ -57,7 +59,7 @@ export async function sendChat({
   signal,
   onToken,
 }) {
-  const res = await fetch("/api/chat", {
+  const res = await fetch(apiUrl("/api/chat"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ messages, provider, baseUrl, model, timeout, stream }),

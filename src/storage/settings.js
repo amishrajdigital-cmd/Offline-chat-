@@ -14,6 +14,7 @@ export const DEFAULT_SETTINGS = {
   localAutoLoad: false,
   localMaxTokens: 512,
   localTemperature: 0.7,
+  localRuntime: "auto",
 };
 
 const LOCAL_THEME_KEY = "raj-ai-theme";
@@ -79,6 +80,11 @@ export async function saveProviderSettings(config) {
   }
   if (config.maxTokens !== undefined) {
     clean.localMaxTokens = clampInt(config.maxTokens, 16, 4096, 512);
+  }
+  if (config.runtime !== undefined) {
+    clean.localRuntime = ["auto", "native", "http"].includes(config.runtime)
+      ? config.runtime
+      : "auto";
   }
 
   for (const [key, value] of Object.entries(clean)) await setSetting(key, value);

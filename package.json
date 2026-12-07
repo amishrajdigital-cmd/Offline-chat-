@@ -3,17 +3,28 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "RAJ AI — local-first, offline-capable AI assistant",
+  "description": "RAJ AI \u2014 local-first, offline-capable AI assistant",
   "scripts": {
     "dev": "RAJ_SERVE=src node server.js",
     "start": "RAJ_SERVE=dist node server.js",
     "build": "node scripts/build.js",
-    "test": "node --test tests/*.test.js"
+    "test": "node --test tests/*.test.js",
+    "cap:sync": "npm run build && npx cap sync android",
+    "cap:add:android": "npx cap add android",
+    "cap:open": "npx cap open android",
+    "android:debug": "cd android && ./gradlew assembleDebug",
+    "android:release": "cd android && ./gradlew assembleRelease"
   },
   "engines": {
     "node": ">=18"
   },
   "dependencies": {
+    "@capacitor/android": "^8.6.3",
+    "@capacitor/app": "^8.1.2",
+    "@capacitor/core": "^8.6.3",
     "node-llama-cpp": "^3.22.4"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^8.6.3"
   }
 }
