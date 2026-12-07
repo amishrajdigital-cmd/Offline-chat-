@@ -30,13 +30,24 @@ export class AIManager {
     return this.provider.getModelInfo();
   }
 
-  async generate(messages, { onToken, signal } = {}) {
+  assertLocalIsolation() {
+    if (this.config.provider === "local" && this.provider?.name !== "local") {
+      throw new AIError(
+        "Local provider is misconfigured. Refusing to fall back to a remote endpoint.",
+        "LOCAL_ISOLATION_VIOLATION"
+      );
+    }
+  }
+
+  async generate(messages, { onToken, onStatus, signal } = {}) {
     if (!this.provider) throw new NoProviderError();
     this.provider.assertConfigured();
+    this.assertLocalIsolation();
     logger.debug("Generating with", this.getModelInfo());
     try {
       return await this.provider.streamResponse(messages, {
         onToken,
+        onStatus,
         stream: Boolean(this.config.streaming),
         signal,
       });
@@ -64,7 +75,10 @@ export class AIManager {
 
   static isValidConfig(config) {
     if (!config) return false;
-    if (!["remote", "local"].includes(config.provider)) return false;
+    if (config.provider === "local") {
+      return Boolean(config.modelId || config.model);
+    }
+    if (config.provider !== "remote") return false;
     if (!normalizeBaseUrl(config.baseUrl)) return false;
     if (!config.model) return false;
     return true;

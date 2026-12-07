@@ -1,21 +1,153 @@
-import { RemoteProvider } from "./RemoteProvider.js";
+import { BaseProvider } from "./BaseProvider.js";
+import { AIError, CancelledError } from "./errors.js";
+import {
+  sendLocalChat,
+  getLocalStatus,
+  cancelLocalGeneration,
+} from "../services/localApi.js";
+import { fileIdFromName } from "../utils/helpers.js";
 
 /**
- * LocalProvider targets a locally-hosted [OI]-compatible runtime
- * (Ollama, llama.cpp server, LM Studio, etc.) reachable by the RAJ AI server.
+ * LocalProvider performs inference with a real llama.cpp runtime (via
+ * node-llama-cpp on the server, or a llama.cpp server on Android).
  *
- * In the browser sandbox we route through the server proxy so that
- * http://127.0.0.1 runtimes on the host machine are reachable and CORS is
- * handled centrally. If no local runtime is running, checkConnection()
- * reports that clearly instead of pretending inference is available.
+ * It never falls back to a remote API: if the local engine is unavailable the
+ * request fails with a clear error instead of silently using the internet.
  */
-export class LocalProvider extends RemoteProvider {
+export class LocalProvider extends BaseProvider {
   constructor(config = {}) {
     super({ ...config, provider: "local" });
     this.name = "local";
+    this.controller = null;
+  }
+
+  get modelId() {
+    return fileIdFromName(this.config.modelId || this.config.model || "");
+  }
+
+  isConfigured() {
+    return Boolean(this.modelId);
+  }
+
+  buildMessages(messages) {
+    return (messages || [])
+      .filter((m) => m && (m.role === "user" || m.role === "assistant" || m.role === "system"))
+      .map((m) => ({ role: m.role, content: String(m.content ?? "") }));
+  }
+
+  options() {
+    return {
+      contextSize: Number(this.config.contextSize) || 2048,
+      threads: Number(this.config.threads) || undefined,
+      maxTokens: Number(this.config.maxTokens) || 512,
+      temperature: Number.isFinite(Number(this.config.temperature))
+        ? Number(this.config.temperature)
+        : 0.7,
+    };
+  }
+
+  async generateResponse(messages) {
+    const { content } = await sendLocalChat({
+      messages: this.buildMessages(messages),
+      modelId: this.modelId,
+      options: { ...this.options(), stream: false },
+    });
+    return { content, model: this.modelId };
+  }
+
+  async streamResponse(messages, { onToken, onStatus, signal } = {}) {
+    this.assertConfigured();
+    const controller = new AbortController();
+    this.controller = controller;
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener("abort", () => controller.abort(), { once: true });
+    }
+
+    try {
+      const result = await sendLocalChat({
+        messages: this.buildMessages(messages),
+        modelId: this.modelId,
+        options: this.options(),
+        signal: controller.signal,
+        onToken,
+        onStatus,
+      });
+      return { content: result.content, model: result.model, stats: result.stats };
+    } catch (err) {
+      if (err?.name === "AbortError" || controller.signal.aborted) {
+        throw new CancelledError();
+      }
+      throw new AIError(
+        err?.message || "Local inference failed",
+        err?.code || "LOCAL_INFERENCE_FAILED",
+        err?.status || 0
+      );
+    } finally {
+      this.controller = null;
+    }
+  }
+
+  async checkConnection() {
+    try {
+      const status = await getLocalStatus();
+      const loadedId = status.modelId;
+      const selected = this.modelId;
+      const loaded = status.status === "ready" || status.status === "generating";
+
+      if (status.runtime !== "available") {
+        return {
+          connected: false,
+          runtime: status.runtime,
+          reason: status.runtimeError || "llama.cpp runtime is not available",
+        };
+      }
+      if (status.status === "loading") {
+        return { connected: false, runtime: status.runtime, reason: "Model is loading" };
+      }
+      if (!loaded) {
+        return {
+          connected: false,
+          runtime: status.runtime,
+          reason: selected ? "Model is not loaded yet" : "No local model selected",
+        };
+      }
+      if (selected && loadedId && selected !== loadedId) {
+        return {
+          connected: false,
+          runtime: status.runtime,
+          reason: `Loaded model (${loadedId}) differs from selection (${selected})`,
+        };
+      }
+      return {
+        connected: true,
+        runtime: status.runtime,
+        backend: status.backend,
+        modelId: loadedId,
+        contextSize: status.contextSize,
+        threads: status.threads,
+        stats: status.lastStats,
+      };
+    } catch (err) {
+      return { connected: false, reason: err?.message || "Local engine is unreachable" };
+    }
   }
 
   getModelInfo() {
-    return { ...super.getModelInfo(), local: true };
+    return {
+      provider: "local",
+      model: this.modelId || null,
+      modelId: this.modelId || null,
+      runtime: "llama.cpp",
+      contextSize: this.options().contextSize,
+      threads: this.options().threads || null,
+      streaming: true,
+      local: true,
+    };
+  }
+
+  cancelGeneration() {
+    if (this.controller) this.controller.abort();
+    cancelLocalGeneration().catch(() => {});
   }
 }

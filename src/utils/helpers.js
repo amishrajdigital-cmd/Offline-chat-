@@ -72,6 +72,14 @@ export function el(tag, props = {}, children = []) {
   return node;
 }
 
+export function fileIdFromName(name) {
+  return String(name || "")
+    .replace(/^.*[/\\]/, "")
+    .replace(/\.gguf$/i, "")
+    .replace(/[^a-zA-Z0-9._-]/g, "-")
+    .slice(0, 120);
+}
+
 export function debounce(fn, wait = 200) {
   let t;
   return (...args) => {

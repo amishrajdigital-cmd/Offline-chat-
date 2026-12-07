@@ -60,6 +60,20 @@ export function Settings(app) {
   const streamCheck = el("input", { type: "checkbox" });
   streamCheck.checked = cfg.streaming !== false;
 
+  const localModelSelect = el("select", { attrs: { "aria-label": "Local model" } });
+  localModelSelect.append(
+    el("option", { value: "", text: "— No local model selected —" })
+  );
+  for (const model of state.localModels || []) {
+    localModelSelect.append(
+      el("option", {
+        value: model.id,
+        text: `${model.id}${model.compatible ? "" : " (incompatible)"}`,
+      })
+    );
+  }
+  localModelSelect.value = cfg.modelId || "";
+
   const statusLine = el("div", {
     class: "hint",
     text: `Connection: ${state.providerStatus}`,
@@ -77,6 +91,9 @@ export function Settings(app) {
         model: modelInput.value,
         timeout: timeoutInput.value,
         streaming: streamCheck.checked,
+        modelId: localModelSelect.value,
+        contextSize: state.localPrefs?.contextSize,
+        threads: state.localPrefs?.threads,
       });
       if (saved) statusLine.textContent = "Configuration saved.";
     },
@@ -100,11 +117,16 @@ export function Settings(app) {
       el("h3", { text: "AI provider" }),
       field("Provider", providerSelect),
       field(
+        "Local model",
+        localModelSelect,
+        "Load a GGUF model in the Models tab. Local inference never falls back to the internet."
+      ),
+      field(
         "Base URL",
         baseUrlInput,
-        "The chat completions endpoint root, e.g. https://api.openai.com/v1 or http://127.0.0.1:11434/v1"
+        "Remote only. The chat completions endpoint root, e.g. https://api.openai.com/v1"
       ),
-      field("Model", modelInput, "The model identifier to request."),
+      field("Remote model", modelInput, "The remote model identifier to request."),
       field("Request timeout (ms)", timeoutInput, "Between 1000 and 600000 ms."),
       el("div", { class: "field" }, [
         el("label", { attrs: { style: "display:flex;align-items:center;gap:0.5rem" } }, [

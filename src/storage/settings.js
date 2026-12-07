@@ -8,6 +8,12 @@ export const DEFAULT_SETTINGS = {
   model: "",
   timeout: 60000,
   streaming: true,
+  localModelId: "",
+  localContextSize: 2048,
+  localThreads: 2,
+  localAutoLoad: false,
+  localMaxTokens: 512,
+  localTemperature: 0.7,
 };
 
 const LOCAL_THEME_KEY = "raj-ai-theme";
@@ -58,6 +64,40 @@ export async function saveProviderSettings(config) {
     timeout: Number(config.timeout) || 60000,
     streaming: Boolean(config.streaming),
   };
+
+  if (config.modelId !== undefined) {
+    clean.localModelId = String(config.modelId || "").trim();
+  }
+  if (config.contextSize !== undefined) {
+    clean.localContextSize = clampInt(config.contextSize, 256, 8192, 2048);
+  }
+  if (config.threads !== undefined) {
+    clean.localThreads = clampInt(config.threads, 1, 8, 2);
+  }
+  if (config.autoLoad !== undefined) {
+    clean.localAutoLoad = Boolean(config.autoLoad);
+  }
+  if (config.maxTokens !== undefined) {
+    clean.localMaxTokens = clampInt(config.maxTokens, 16, 4096, 512);
+  }
+
+  for (const [key, value] of Object.entries(clean)) await setSetting(key, value);
+  return clean;
+}
+
+function clampInt(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(Math.floor(n), min), max);
+}
+
+export async function saveLocalSettings({ modelId, contextSize, threads, autoLoad, maxTokens }) {
+  const clean = {};
+  if (modelId !== undefined) clean.localModelId = String(modelId || "").trim();
+  if (contextSize !== undefined) clean.localContextSize = clampInt(contextSize, 256, 8192, 2048);
+  if (threads !== undefined) clean.localThreads = clampInt(threads, 1, 8, 2);
+  if (autoLoad !== undefined) clean.localAutoLoad = Boolean(autoLoad);
+  if (maxTokens !== undefined) clean.localMaxTokens = clampInt(maxTokens, 16, 4096, 512);
   for (const [key, value] of Object.entries(clean)) await setSetting(key, value);
   return clean;
 }

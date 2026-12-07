@@ -22,11 +22,26 @@ import { addMessage, getMessages, updateMessage } from "../storage/messages.js";
 import {
   getSettings,
   saveProviderSettings,
+  saveLocalSettings,
   setSetting,
   getCachedTheme,
   getStorageEstimate,
   formatBytes,
 } from "../storage/settings.js";
+import {
+  getLocalStatus,
+  listLocalModels,
+  getLocalCatalog,
+  loadLocalModel as loadLocalModelApi,
+  unloadLocalModel as unloadLocalModelApi,
+  deleteLocalModel as deleteLocalModelApi,
+  startModelDownload,
+  getDownloadProgress,
+  cancelModelDownload as cancelModelDownloadApi,
+  clearDownloadState,
+  importLocalModel as importLocalModelApi,
+  saveLocalConfig,
+} from "../services/localApi.js";
 import { initNetworkStatus } from "../offline/networkStatus.js";
 import { registerServiceWorker } from "../offline/serviceWorker.js";
 import { clearAppCache } from "../offline/cacheManager.js";
@@ -57,14 +72,16 @@ export class App {
     document.documentElement.setAttribute("data-theme", theme);
 
     const settings = await getSettings();
-    const provider = {
-      provider: settings.provider || "none",
-      baseUrl: settings.baseUrl || "",
-      model: settings.model || "",
-      timeout: settings.timeout || 60000,
-      streaming: settings.streaming !== false,
-    };
-    setState({ theme, provider });
+    const provider = App.toAIConfig(settings);
+    setState({
+      theme,
+      provider,
+      localPrefs: {
+        contextSize: provider.contextSize,
+        threads: provider.threads,
+        autoLoad: Boolean(settings.localAutoLoad),
+      },
+    });
     this.ai.setConfig(provider);
 
     const persistent = await initDatabase();
@@ -82,7 +99,23 @@ export class App {
     setState({ ready: true });
 
     this.refreshProviderStatus();
+    this.refreshLocalStatus();
+    this.loadLocalCatalog();
     logger.info("RAJ AI initialized.");
+  }
+
+  static toAIConfig(settings) {
+    return {
+      provider: settings.provider || "none",
+      baseUrl: settings.baseUrl || "",
+      model: settings.model || "",
+      timeout: Number(settings.timeout) || 60000,
+      streaming: settings.streaming !== false,
+      modelId: settings.localModelId || "",
+      contextSize: Number(settings.localContextSize) || 2048,
+      threads: Number(settings.localThreads) || 2,
+      maxTokens: Number(settings.localMaxTokens) || 512,
+    };
   }
 
   /* ---------------------------------------------------------------------- */
@@ -96,6 +129,15 @@ export class App {
     }
     this.closeSidebar();
     this.renderMain(true);
+
+    if (view === "models" || view === "settings") {
+      this.refreshLocalModels().then(() => {
+        if (this.state.view === view) this.renderMain(false);
+      });
+      this.refreshLocalStatus().then(() => {
+        if (this.state.view === view) this.renderMain(false);
+      });
+    }
   }
 
   setView(view) {
@@ -336,12 +378,14 @@ export class App {
     this.renderMain(true);
 
     if (!this.ai.isConfigured()) {
+      const local = this.state.provider.provider === "local";
       setState({
-        errorNotice:
-          "No AI model configured. Connect a local model or configure an online endpoint in Settings.",
+        errorNotice: local
+          ? "No local model selected. Open Models, download or import a GGUF model, then load it."
+          : "No AI model configured. Connect a local model or configure an online endpoint in Settings.",
       });
       this.renderMain(true);
-      this.toast("No AI model configured.", "error");
+      this.toast(local ? "No local model selected." : "No AI model configured.", "error");
       return;
     }
 
@@ -364,12 +408,15 @@ export class App {
     const history = this.buildHistory();
     if (!history.length) return;
 
-    const model = this.state.provider.model || null;
+    const isLocal = this.state.provider.provider === "local";
+    const model = isLocal
+      ? this.state.provider.modelId || null
+      : this.state.provider.model || null;
     const assistant = await addMessage({
       conversationId,
       role: "assistant",
       content: "",
-      status: "streaming",
+      status: isLocal ? "loading" : "streaming",
       model,
     });
 
@@ -385,16 +432,29 @@ export class App {
 
     this.abortController = new AbortController();
 
+    const onStatus = (event) => {
+      if (!event || !event.status) return;
+      if (event.status === "loading") {
+        setState({ modelLoading: true });
+        this.setAssistantStatus(assistant.id, "loading");
+        this.renderMain(true);
+      } else if (event.status === "generating") {
+        setState({ modelLoading: false });
+        this.setAssistantStatus(assistant.id, "streaming");
+      }
+    };
+
     try {
       const { content } = await this.ai.generate(history, {
         signal: this.abortController.signal,
+        onStatus,
         onToken: (token) => this.appendToken(assistant.id, token),
       });
       const finalContent = content || this.streamedContent;
       await updateMessage(assistant.id, { content: finalContent, status: "complete" });
       await touchConversation(conversationId);
       this.updateLocalMessage(assistant.id, { content: finalContent, status: "complete" });
-      setState({ providerStatus: "ready" });
+      setState({ providerStatus: "ready", modelLoading: false });
     } catch (err) {
       if (err instanceof CancelledError || err?.code === "CANCELLED") {
         const partial = this.streamedContent;
@@ -411,21 +471,35 @@ export class App {
         const message = err?.message || "The AI request failed.";
         await updateMessage(assistant.id, { content: message, status: "error" });
         this.updateLocalMessage(assistant.id, { content: message, status: "error" });
-        setState({ providerStatus: "error" });
+        setState({ providerStatus: isLocal ? "idle" : "error", modelLoading: false });
         this.toast(message, "error");
       }
     } finally {
       this.abortController = null;
       this.streamingMessageId = null;
-      setState({ generating: false });
+      setState({ generating: false, modelLoading: false });
       await this.reloadConversations();
       this.renderSidebarOnly();
       this.renderMain(true);
+      if (isLocal) await this.refreshLocalStatus();
     }
+  }
+
+  setAssistantStatus(messageId, status) {
+    const messages = this.state.messages.map((m) =>
+      m.id === messageId ? { ...m, status } : m
+    );
+    setState({ messages });
+    updateMessage(messageId, { status }).catch(() => {});
   }
 
   appendToken(messageId, token) {
     this.streamedContent += token;
+    const current = this.state.messages.find((m) => m.id === messageId);
+    if (current && current.status === "loading") {
+      this.setAssistantStatus(messageId, "streaming");
+      this.renderMain(true);
+    }
     if (!this.streamBubble) {
       const node = this.threadEl?.querySelector(`[data-id="${messageId}"]`);
       this.streamBubble = node?.__bubble || null;
@@ -469,24 +543,38 @@ export class App {
       return;
     }
 
-    await updateMessage(message.id, { content: "", status: "streaming" });
-    this.updateLocalMessage(message.id, { content: "", status: "streaming" });
+    const isLocal = this.state.provider.provider === "local";
+    await updateMessage(message.id, { content: "", status: isLocal ? "loading" : "streaming" });
+    this.updateLocalMessage(message.id, { content: "", status: isLocal ? "loading" : "streaming" });
     this.streamedContent = "";
     this.streamingMessageId = message.id;
     setState({ generating: true });
     this.renderMain(true);
 
     this.abortController = new AbortController();
+
+    const onStatus = (event) => {
+      if (!event || !event.status) return;
+      if (event.status === "loading") {
+        setState({ modelLoading: true });
+        this.setAssistantStatus(message.id, "loading");
+      } else if (event.status === "generating") {
+        setState({ modelLoading: false });
+        this.setAssistantStatus(message.id, "streaming");
+      }
+    };
+
     try {
       const { content } = await this.ai.generate(history, {
         signal: this.abortController.signal,
+        onStatus,
         onToken: (token) => this.appendToken(message.id, token),
       });
       const finalContent = content || this.streamedContent;
       await updateMessage(message.id, { content: finalContent, status: "complete" });
       await touchConversation(conversationId);
       this.updateLocalMessage(message.id, { content: finalContent, status: "complete" });
-      setState({ providerStatus: "ready" });
+      setState({ providerStatus: "ready", modelLoading: false });
     } catch (err) {
       if (err instanceof CancelledError || err?.code === "CANCELLED") {
         this.toast("Generation stopped.");
@@ -502,14 +590,15 @@ export class App {
         const text = err?.message || "The AI request failed.";
         await updateMessage(message.id, { content: text, status: "error" });
         this.updateLocalMessage(message.id, { content: text, status: "error" });
-        setState({ providerStatus: "error" });
+        setState({ providerStatus: isLocal ? "idle" : "error", modelLoading: false });
         this.toast(text, "error");
       }
     } finally {
       this.abortController = null;
       this.streamingMessageId = null;
-      setState({ generating: false });
+      setState({ generating: false, modelLoading: false });
       this.renderMain(true);
+      if (isLocal) await this.refreshLocalStatus();
     }
   }
 
@@ -534,11 +623,57 @@ export class App {
 
   async saveProviderConfig(config) {
     const saved = await saveProviderSettings(config);
-    setState({ provider: saved });
-    this.ai.setConfig(saved);
+    const next = {
+      ...this.state.provider,
+      provider: saved.provider,
+      baseUrl: saved.baseUrl,
+      model: saved.model,
+      timeout: saved.timeout,
+      streaming: saved.streaming,
+    };
+    if (saved.localModelId !== undefined) next.modelId = saved.localModelId;
+    if (saved.localContextSize !== undefined) next.contextSize = saved.localContextSize;
+    if (saved.localThreads !== undefined) next.threads = saved.localThreads;
+    if (saved.localMaxTokens !== undefined) next.maxTokens = saved.localMaxTokens;
+
+    setState({
+      provider: next,
+      localPrefs: {
+        contextSize: next.contextSize,
+        threads: next.threads,
+        autoLoad: saved.localAutoLoad ?? this.state.localPrefs.autoLoad,
+      },
+    });
+    this.ai.setConfig(next);
     await this.refreshProviderStatus();
     this.toast("AI configuration saved.", "success");
-    return saved;
+    return next;
+  }
+
+  async saveLocalPrefs(prefs) {
+    const saved = await saveLocalSettings({
+      contextSize: prefs.contextSize,
+      threads: prefs.threads,
+      autoLoad: prefs.autoLoad,
+    });
+    setState({
+      localPrefs: {
+        contextSize: saved.localContextSize ?? this.state.localPrefs.contextSize,
+        threads: saved.localThreads ?? this.state.localPrefs.threads,
+        autoLoad: saved.localAutoLoad ?? this.state.localPrefs.autoLoad,
+      },
+    });
+    try {
+      await saveLocalConfig({
+        contextSize: saved.localContextSize,
+        threads: saved.localThreads,
+        autoLoad: saved.localAutoLoad,
+      });
+    } catch {
+      /* server config is best-effort */
+    }
+    this.toast("Performance settings saved.", "success");
+    this.renderMain(false);
   }
 
   async checkConnection() {
@@ -549,14 +684,214 @@ export class App {
   }
 
   async refreshProviderStatus() {
-    if (this.state.provider.provider === "none") {
+    const provider = this.state.provider.provider;
+    if (provider === "none") {
       setState({ providerStatus: "idle" });
       this.refreshStatus();
       return;
     }
+
+    if (provider === "local") {
+      const result = await this.ai.checkConnection();
+      let status = "idle";
+      if (result.connected) status = "ready";
+      else if (result.runtime === "unavailable") status = "error";
+      setState({ providerStatus: status });
+      this.refreshStatus();
+      return;
+    }
+
     const result = await this.ai.checkConnection();
     setState({ providerStatus: result.connected ? "ready" : "error" });
     this.refreshStatus();
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Local inference                                                        */
+  /* ---------------------------------------------------------------------- */
+
+  async refreshLocalStatus({ rerender = false } = {}) {
+    try {
+      const status = await getLocalStatus();
+      setState({
+        localEngine: status,
+        modelLoading: status.status === "loading",
+      });
+      if (this.state.provider.provider === "local") {
+        await this.refreshProviderStatus();
+      }
+    } catch (err) {
+      setState({ localEngine: null });
+      logger.warn("Local status unavailable:", err?.message || err);
+    }
+    if (rerender) this.renderMain(false);
+  }
+
+  async loadLocalCatalog() {
+    try {
+      const { catalog } = await getLocalCatalog();
+      setState({ localCatalog: catalog });
+      this.renderMain(false);
+    } catch {
+      /* catalog is optional */
+    }
+    await this.refreshLocalModels();
+  }
+
+  async refreshLocalModels() {
+    try {
+      const { models } = await listLocalModels(this.state.localPrefs.contextSize);
+      setState({ localModels: models });
+    } catch (err) {
+      logger.warn("Could not list local models:", err?.message || err);
+    }
+  }
+
+  async loadLocalModel(id) {
+    const prefs = this.state.localPrefs;
+    setState({ modelLoading: true });
+    this.refreshStatus();
+    this.toast(`Loading ${id}…`);
+    try {
+      await loadLocalModelApi({
+        modelId: id,
+        contextSize: prefs.contextSize,
+        threads: prefs.threads,
+      });
+      await this.selectLocalModel(id, { quiet: true });
+      await this.refreshLocalStatus({ rerender: true });
+      await this.refreshProviderStatus();
+      this.toast("Model loaded. Local inference is ready.", "success");
+    } catch (err) {
+      this.toast(`Load failed: ${err.message}`, "error");
+      await this.refreshLocalStatus({ rerender: true });
+    } finally {
+      setState({ modelLoading: false });
+      this.refreshStatus();
+    }
+  }
+
+  async unloadLocalModel() {
+    try {
+      await unloadLocalModelApi();
+      await this.refreshLocalStatus({ rerender: true });
+      await this.refreshProviderStatus();
+      this.toast("Model unloaded.");
+    } catch (err) {
+      this.toast(`Unload failed: ${err.message}`, "error");
+    }
+  }
+
+  async selectLocalModel(id, { quiet = false } = {}) {
+    const next = {
+      ...this.state.provider,
+      provider: "local",
+      modelId: id,
+      contextSize: this.state.localPrefs.contextSize,
+      threads: this.state.localPrefs.threads,
+    };
+    setState({ provider: next });
+    this.ai.setConfig(next);
+    try {
+      await saveLocalSettings({ modelId: id });
+      await setSetting("provider", "local");
+    } catch {
+      /* ignore */
+    }
+    await this.refreshProviderStatus();
+    if (!quiet) {
+      this.toast(`Using ${id} for local inference.`, "success");
+      this.renderMain(false);
+    }
+  }
+
+  async deleteLocalModel(id) {
+    if (!window.confirm(`Delete model "${id}" from disk?`)) return;
+    try {
+      await deleteLocalModelApi(id);
+      if (this.state.provider.modelId === id) {
+        const next = { ...this.state.provider, modelId: "" };
+        setState({ provider: next });
+        this.ai.setConfig(next);
+      }
+      await this.refreshLocalModels();
+      await this.refreshLocalStatus({ rerender: true });
+      this.toast("Model deleted.", "success");
+    } catch (err) {
+      this.toast(`Delete failed: ${err.message}`, "error");
+    }
+  }
+
+  async downloadModel(id) {
+    try {
+      const download = await startModelDownload({ id });
+      setState({ download });
+      this.renderMain(false);
+      this.startDownloadPolling();
+    } catch (err) {
+      this.toast(`Download failed: ${err.message}`, "error");
+    }
+  }
+
+  async cancelModelDownload() {
+    try {
+      await cancelModelDownloadApi();
+      this.toast("Download cancelled.");
+    } catch (err) {
+      this.toast(`Could not cancel: ${err.message}`, "error");
+    }
+  }
+
+  startDownloadPolling() {
+    this.stopDownloadPolling();
+    this.downloadTimer = setInterval(async () => {
+      try {
+        const { download } = await getDownloadProgress();
+        setState({ download });
+        if (this.state.view === "models") this.renderMain(false);
+
+        if (!download) {
+          this.stopDownloadPolling();
+          return;
+        }
+        if (download.status === "complete") {
+          this.stopDownloadPolling();
+          await this.refreshLocalModels();
+          await clearDownloadState().catch(() => {});
+          setState({ download: null });
+          this.renderMain(false);
+          this.toast("Model downloaded and validated.", "success");
+        } else if (download.status === "error") {
+          this.stopDownloadPolling();
+          this.toast(`Download failed: ${download.error}`, "error");
+        }
+      } catch {
+        /* keep polling */
+      }
+    }, 900);
+  }
+
+  stopDownloadPolling() {
+    if (this.downloadTimer) {
+      clearInterval(this.downloadTimer);
+      this.downloadTimer = null;
+    }
+  }
+
+  async importLocalModel(file) {
+    if (!/\.gguf$/i.test(file.name)) {
+      this.toast("Please choose a .gguf file.", "error");
+      return;
+    }
+    this.toast(`Importing ${file.name}…`);
+    try {
+      await importLocalModelApi(file);
+      await this.refreshLocalModels();
+      this.renderMain(false);
+      this.toast("Model imported.", "success");
+    } catch (err) {
+      this.toast(`Import failed: ${err.message}`, "error");
+    }
   }
 
   async getStorageUsageText() {

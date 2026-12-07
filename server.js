@@ -2,6 +2,24 @@ import { createServer } from "node:http";
 import { readFile, stat, readFile as readFileCb } from "node:fs/promises";
 import { extname, join, normalize, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  initEngine,
+  getStatus as getLocalStatus,
+  loadModel,
+  unloadModel,
+  generate as generateLocal,
+  cancelGeneration,
+  ensureRuntime,
+} from "./server/llm/engine.js";
+import { listModels, deleteModel, importModelFromStream, findModel } from "./server/llm/models.js";
+import { MODEL_CATALOG, getCatalogEntry } from "./server/llm/catalog.js";
+import {
+  startDownload,
+  getDownloadState,
+  cancelDownload,
+  clearDownloadState,
+} from "./server/llm/downloader.js";
+import { readLocalConfig, writeLocalConfig } from "./server/llm/config.js";
 
 const root = dirname(fileURLToPath(import.meta.url));
 const distDir = join(root, "dist");
@@ -388,6 +406,216 @@ async function handleStatic(req, res, urlPath) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Local inference API                                                        */
+/* -------------------------------------------------------------------------- */
+
+async function handleLocalStatus(req, res) {
+  const config = await readLocalConfig();
+  sendJson(res, 200, { ...getLocalStatus(), config });
+}
+
+async function handleLocalModels(req, res) {
+  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  const contextSize = Number(url.searchParams.get("contextSize")) || 2048;
+  const models = await listModels({ contextSize });
+  sendJson(res, 200, { models, modelsDir: getLocalStatus().modelsDir });
+}
+
+async function handleLocalCatalog(req, res) {
+  sendJson(res, 200, { catalog: MODEL_CATALOG });
+}
+
+async function handleLocalLoad(req, res) {
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (err) {
+    sendJson(res, 400, { error: err.message });
+    return;
+  }
+  try {
+    const status = await loadModel({
+      modelId: body.modelId,
+      contextSize: body.contextSize,
+      threads: body.threads,
+    });
+    sendJson(res, 200, status);
+  } catch (err) {
+    sendJson(res, 400, { error: err.message, code: err.code || "LOAD_FAILED" });
+  }
+}
+
+async function handleLocalUnload(req, res) {
+  try {
+    const status = await unloadModel();
+    sendJson(res, 200, status);
+  } catch (err) {
+    sendJson(res, 400, { error: err.message, code: err.code || "UNLOAD_FAILED" });
+  }
+}
+
+async function handleLocalCancel(req, res) {
+  const cancelled = cancelGeneration();
+  sendJson(res, 200, { cancelled });
+}
+
+function writeSseEvent(res, payload) {
+  res.write(`data: ${JSON.stringify(payload)}\n\n`);
+}
+
+async function handleLocalChat(req, res) {
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (err) {
+    sendJson(res, 400, { error: err.message });
+    return;
+  }
+
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  if (!messages.length) {
+    sendJson(res, 400, { error: "At least one message is required." });
+    return;
+  }
+
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+  });
+
+  const controller = new AbortController();
+  let closed = false;
+  req.on("close", () => {
+    closed = true;
+    controller.abort();
+  });
+
+  try {
+    const result = await generateLocal({
+      messages,
+      modelId: body.modelId,
+      options: body.options || {},
+      signal: controller.signal,
+      onStatus: (status) => {
+        if (!closed) writeSseEvent(res, { type: "status", ...status });
+      },
+      onToken: (delta) => {
+        if (!closed) writeSseEvent(res, { type: "delta", delta });
+      },
+    });
+    if (!closed) {
+      writeSseEvent(res, {
+        type: "done",
+        model: result.model,
+        stats: result.stats || null,
+        cancelled: Boolean(result.cancelled),
+      });
+    }
+  } catch (err) {
+    if (!closed) {
+      writeSseEvent(res, {
+        type: "error",
+        error: err?.message || "Local generation failed.",
+        code: err?.code || "GENERATION_FAILED",
+      });
+    }
+  } finally {
+    if (!closed) res.end();
+  }
+}
+
+async function handleLocalDownload(req, res) {
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (err) {
+    sendJson(res, 400, { error: err.message });
+    return;
+  }
+
+  try {
+    let url = body.url;
+    let filename = body.filename;
+    if (body.id) {
+      const entry = getCatalogEntry(body.id);
+      if (!entry) {
+        sendJson(res, 404, { error: "Unknown catalog model." });
+        return;
+      }
+      url = entry.url;
+      filename = entry.id;
+    }
+    if (!url) {
+      sendJson(res, 400, { error: "A catalog id or download URL is required." });
+      return;
+    }
+    const state = await startDownload({ id: body.id, url, filename });
+    sendJson(res, 202, state);
+  } catch (err) {
+    sendJson(res, 400, { error: err.message });
+  }
+}
+
+async function handleLocalDownloadProgress(req, res) {
+  sendJson(res, 200, { download: getDownloadState() });
+}
+
+async function handleLocalDownloadCancel(req, res) {
+  const cancelled = cancelDownload();
+  sendJson(res, 200, { cancelled });
+}
+
+async function handleLocalDelete(req, res) {
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (err) {
+    sendJson(res, 400, { error: err.message });
+    return;
+  }
+  try {
+    const status = getLocalStatus();
+    await deleteModel(body.id, { loadedId: status.modelId });
+    sendJson(res, 200, { deleted: true, id: body.id });
+  } catch (err) {
+    sendJson(res, 400, { error: err.message });
+  }
+}
+
+async function handleLocalImport(req, res) {
+  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  const filename = url.searchParams.get("filename") || `imported-${Date.now()}.gguf`;
+  try {
+    const model = await importModelFromStream(req, { filename });
+    sendJson(res, 201, { imported: true, model });
+  } catch (err) {
+    sendJson(res, 400, { error: err.message });
+  }
+}
+
+async function handleLocalConfig(req, res) {
+  if (req.method === "GET") {
+    sendJson(res, 200, await readLocalConfig());
+    return;
+  }
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (err) {
+    sendJson(res, 400, { error: err.message });
+    return;
+  }
+  const patch = {};
+  if (typeof body.modelId === "string" || body.modelId === null) patch.modelId = body.modelId;
+  if (body.contextSize != null) patch.contextSize = Number(body.contextSize);
+  if (body.threads != null) patch.threads = Number(body.threads);
+  if (body.autoLoad != null) patch.autoLoad = Boolean(body.autoLoad);
+  sendJson(res, 200, await writeLocalConfig(patch));
+}
+
+/* -------------------------------------------------------------------------- */
 /* Server                                                                     */
 /* -------------------------------------------------------------------------- */
 
@@ -399,6 +627,26 @@ const server = createServer(async (req, res) => {
     if (path === "/api/health") return await handleHealth(req, res);
     if (path === "/api/config") return await handleConfig(req, res);
     if (path === "/api/chat" && req.method === "POST") return await handleChat(req, res);
+
+    if (path === "/api/local/status" && req.method === "GET") return await handleLocalStatus(req, res);
+    if (path === "/api/local/models" && req.method === "GET") return await handleLocalModels(req, res);
+    if (path === "/api/local/models/delete" && req.method === "POST") return await handleLocalDelete(req, res);
+    if (path === "/api/local/catalog" && req.method === "GET") return await handleLocalCatalog(req, res);
+    if (path === "/api/local/load" && req.method === "POST") return await handleLocalLoad(req, res);
+    if (path === "/api/local/unload" && req.method === "POST") return await handleLocalUnload(req, res);
+    if (path === "/api/local/cancel" && req.method === "POST") return await handleLocalCancel(req, res);
+    if (path === "/api/local/chat" && req.method === "POST") return await handleLocalChat(req, res);
+    if (path === "/api/local/download" && req.method === "POST") return await handleLocalDownload(req, res);
+    if (path === "/api/local/download" && req.method === "GET") return await handleLocalDownloadProgress(req, res);
+    if (path === "/api/local/download/cancel" && req.method === "POST") return await handleLocalDownloadCancel(req, res);
+    if (path === "/api/local/download/clear" && req.method === "POST") {
+      await clearDownloadState();
+      sendJson(res, 200, { cleared: true });
+      return;
+    }
+    if (path === "/api/local/import" && req.method === "POST") return await handleLocalImport(req, res);
+    if (path === "/api/local/config") return await handleLocalConfig(req, res);
+
     if (path.startsWith("/api/")) {
       sendJson(res, 404, { error: "Unknown API route" });
       return;
@@ -418,4 +666,17 @@ const server = createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`RAJ AI running at http://${HOST}:${PORT}`);
+  initEngine()
+    .then((status) => {
+      if (status.runtime === "available") {
+        console.log(
+          `Local inference runtime ready (llama.cpp backend: ${status.backend || "cpu"}).`
+        );
+      } else {
+        console.log(
+          `Local inference runtime unavailable: ${status.runtimeError || "unknown reason"}`
+        );
+      }
+    })
+    .catch((err) => console.log(`Local inference init failed: ${err.message}`));
 });

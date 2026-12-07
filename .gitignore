@@ -5,3 +5,8 @@ dist
 .env.local
 *.log
 .DS_Store
+
+# Local GGUF models and engine state (large binaries, not source)
+models/*.gguf
+models/*.part
+models/.raj-local.json

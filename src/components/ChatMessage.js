@@ -15,7 +15,16 @@ export function ChatMessage(app, message) {
   });
 
   const bubble = el("div", { class: "bubble" });
-  if (message.status === "streaming" && !message.content) {
+  if (message.status === "loading") {
+    bubble.append(
+      el("span", { class: "typing", attrs: { "aria-label": "Loading model" } }, [
+        el("span"),
+        el("span"),
+        el("span"),
+      ]),
+      el("span", { class: "loading-label", text: " Loading model…" })
+    );
+  } else if (message.status === "streaming" && !message.content) {
     bubble.append(
       el("span", { class: "typing", attrs: { "aria-label": "Generating response" } }, [
         el("span"),

@@ -9,8 +9,24 @@ export const initialState = {
   searchQuery: "",
   view: "chat",
   providerStatus: "unknown",
-  provider: { provider: "none", baseUrl: "", model: "", timeout: 60000, streaming: true },
+  provider: {
+    provider: "none",
+    baseUrl: "",
+    model: "",
+    timeout: 60000,
+    streaming: true,
+    modelId: "",
+    contextSize: 2048,
+    threads: 2,
+    maxTokens: 512,
+  },
   storagePersistent: true,
+  localEngine: null,
+  localModels: [],
+  localCatalog: [],
+  download: null,
+  modelLoading: false,
+  localPrefs: { contextSize: 2048, threads: 2, autoLoad: false },
 };
 
 let state = { ...initialState };
