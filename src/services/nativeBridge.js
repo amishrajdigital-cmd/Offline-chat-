@@ -192,6 +192,24 @@ export function getInferenceStatus() {
   return call("getInferenceStatus");
 }
 
+/** List GGUF models stored in the app's private storage. */
+export function listNativeModels() {
+  return call("listModels");
+}
+
+/** Open the Android document picker and import a GGUF into private storage. */
+export function pickNativeModel() {
+  return call("pickModel");
+}
+
+export function deleteNativeModel(id) {
+  return call("deleteModel", { modelId: id });
+}
+
+export function getNativeModelInfo() {
+  return call("getModelInfo");
+}
+
 function uid() {
   try {
     if (globalThis.crypto?.randomUUID) return `gen_${globalThis.crypto.randomUUID()}`;

@@ -12,6 +12,9 @@ import {
   getNativeRuntimeInfo,
   isNativePlatform,
   onAppStateChange,
+  listNativeModels,
+  pickNativeModel,
+  deleteNativeModel as deleteNativeModelApi,
 } from "../services/nativeBridge.js";
 import { CancelledError } from "../ai/errors.js";
 import { initDatabase } from "../storage/database.js";
@@ -107,10 +110,12 @@ export class App {
     this.refreshLocalStatus();
     if (isNativePlatform()) {
       this.refreshNativeRuntime();
+      this.loadNativeModels();
       this.nativeLifecycleOff = onAppStateChange((event) => {
         if (event?.isActive) {
           this.refreshNativeRuntime();
           this.refreshLocalStatus();
+          this.loadNativeModels();
         }
       });
     } else {
@@ -157,9 +162,15 @@ export class App {
     this.renderMain(true);
 
     if (view === "models" || view === "settings") {
-      this.refreshLocalModels().then(() => {
-        if (this.state.view === view) this.renderCurrent();
-      });
+      if (isNativePlatform()) {
+        this.loadNativeModels().then(() => {
+          if (this.state.view === view) this.renderCurrent();
+        });
+      } else {
+        this.refreshLocalModels().then(() => {
+          if (this.state.view === view) this.renderCurrent();
+        });
+      }
       this.refreshLocalStatus().then(() => {
         if (this.state.view === view) this.renderCurrent();
       });
@@ -770,8 +781,47 @@ export class App {
     await this.refreshLocalModels();
   }
 
+  async loadNativeModels() {
+    if (!isNativePlatform()) return;
+    try {
+      const { models, modelsDir } = await listNativeModels();
+      setState({ nativeModels: Array.isArray(models) ? models : [], nativeModelsDir: modelsDir });
+    } catch (err) {
+      logger.warn("Could not list native models:", err?.message || err);
+      setState({ nativeModels: [] });
+    }
+    if (this.state.view === "models") this.renderCurrent();
+  }
+
+  async importNativeModel() {
+    setState({ nativeImporting: true });
+    this.toast("Choose a GGUF model file…");
+    try {
+      const model = await pickNativeModel();
+      await this.loadNativeModels();
+      if (model?.id) this.toast(`Imported ${model.id}. Load it to start chatting.`, "success");
+    } catch (err) {
+      if (err?.code !== "CANCELLED") this.toast(`Import failed: ${err?.message || err}`, "error");
+    } finally {
+      setState({ nativeImporting: false });
+      if (this.state.view === "models") this.renderCurrent();
+    }
+  }
+
+  async deleteNativeModel(id) {
+    if (!window.confirm(`Delete model "${id}" from this device?`)) return;
+    try {
+      await deleteNativeModelApi(id);
+      await this.loadNativeModels();
+      await this.refreshLocalStatus({ rerender: true });
+      this.toast("Model deleted.", "success");
+    } catch (err) {
+      this.toast(`Delete failed: ${err?.message || err}`, "error");
+    }
+  }
+
   async refreshLocalModels() {
-    if (isNativePlatform()) return;
+    if (isNativePlatform()) return this.loadNativeModels();
     try {
       const { models } = await listLocalModels(this.state.localPrefs.contextSize);
       setState({ localModels: models });

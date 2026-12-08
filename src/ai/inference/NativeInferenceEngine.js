@@ -55,7 +55,9 @@ export class NativeInferenceEngine extends InferenceEngine {
   }
 
   async loadModel({ modelId, modelPath, contextSize, threads } = {}) {
-    return nativeLoadModel({ modelId, modelPath, contextSize, threads });
+    const args = { modelId, contextSize, threads };
+    if (modelPath) args.modelPath = modelPath;
+    return nativeLoadModel(args);
   }
 
   async unloadModel() {

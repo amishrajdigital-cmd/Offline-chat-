@@ -169,6 +169,93 @@ function catalogCard(app, entry, installed, download) {
   return card;
 }
 
+function nativeModelCard(app, model) {
+  const engine = app.state.localEngine;
+  const loaded = Boolean(model.loaded) || engine?.modelId === model.id;
+  const selected = app.state.provider.provider === "local" && app.state.provider.modelId === model.id;
+  const busy = app.state.generating || app.state.modelLoading;
+  const compatible = model.compatible !== false && model.valid !== false;
+
+  const card = el("div", { class: `model-card${loaded ? " loaded" : ""}` });
+  card.append(
+    el("div", { class: "model-head" }, [
+      el("div", { class: "model-title" }, [
+        el("strong", { text: model.id }),
+        loaded ? badge("Loaded", "good") : selected ? badge("Selected", "accent") : null,
+      ]),
+      el("div", { class: "model-tags" }, [
+        badge(model.architecture || "unknown", "muted"),
+        badge(model.quantization || "unknown", "muted"),
+        badge(formatBytes(model.fileSizeBytes || 0), "muted"),
+        compatible ? badge("Compatible", "good") : badge("Incompatible", "bad"),
+      ]),
+    ])
+  );
+
+  const meta = [
+    model.contextLength ? `ctx ${model.contextLength}` : null,
+    model.memory?.totalMb ? `~${model.memory.totalMb} MB RAM` : null,
+    model.blockCount ? `${model.blockCount} layers` : null,
+    model.name || null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  if (meta) card.append(el("div", { class: "model-meta", text: meta }));
+
+  for (const issue of model.issues || []) {
+    card.append(el("div", { class: "model-issues", text: issue }));
+  }
+  for (const warning of model.warnings || []) {
+    card.append(el("div", { class: "model-warnings", text: warning }));
+  }
+
+  const actions = el("div", { class: "btn-row" });
+  if (compatible) {
+    if (loaded) {
+      actions.append(
+        el("button", {
+          class: "btn",
+          type: "button",
+          text: "Unload",
+          disabled: busy,
+          onClick: () => app.unloadLocalModel(),
+        })
+      );
+    } else {
+      actions.append(
+        el("button", {
+          class: "btn primary",
+          type: "button",
+          text: "Load & use",
+          disabled: busy || !compatible,
+          onClick: () => app.loadLocalModel(model.id),
+        })
+      );
+    }
+    if (!selected) {
+      actions.append(
+        el("button", {
+          class: "btn",
+          type: "button",
+          text: "Select",
+          onClick: () => app.selectLocalModel(model.id),
+        })
+      );
+    }
+  }
+  actions.append(
+    el("button", {
+      class: "btn danger",
+      type: "button",
+      text: "Delete",
+      disabled: loaded || busy,
+      onClick: () => app.deleteNativeModel(model.id),
+    })
+  );
+  card.append(actions);
+  return card;
+}
+
 function nativeModelManager(app) {
   const state = app.state;
   const engine = state.localEngine;
@@ -180,71 +267,45 @@ function nativeModelManager(app) {
     el("p", {
       class: "section-note",
       text:
-        "On Android, local inference is delegated to the RajAINative Capacitor plugin. The plugin interface is registered, but llama.cpp is not integrated yet, so generation is unavailable. Responses are never simulated and never silently sent to the internet.",
+        "On-device inference with llama.cpp (compiled into the app). Models run entirely offline on this phone. Nothing is sent to the internet unless you explicitly configure a remote provider.",
     })
   );
 
-  const deviceSection = el("div", { class: "section" }, [el("h3", { text: "Device" })]);
-  if (!native) {
-    deviceSection.append(el("p", { class: "hint", text: "Reading native device info…" }));
-  } else {
-    const d = native.device || {};
-    const m = native.memory || {};
-    deviceSection.append(
-      el("div", { class: "kv-grid" }, [
-        el("span", { text: "Platform" }),
-        el("span", { text: `${native.platform}${native.native ? " (native)" : ""}` }),
-        el("span", { text: "Native plugin" }),
-        el("span", { text: native.pluginAvailable ? "registered" : "not registered" }),
-        el("span", { text: "Device" }),
-        el("span", { text: [d.manufacturer, d.model].filter(Boolean).join(" ") || "—" }),
-        el("span", { text: "Android" }),
-        el("span", { text: d.androidVersion ? `${d.androidVersion} (SDK ${d.sdkInt ?? "?"})` : "—" }),
-        el("span", { text: "CPU cores" }),
-        el("span", { text: d.cpuCores != null ? String(d.cpuCores) : "—" }),
-        el("span", { text: "ABIs" }),
-        el("span", { class: "mono", text: (d.abis || []).join(", ") || "—" }),
-        el("span", { text: "RAM" }),
-        el("span", {
-          text:
-            m.totalMb != null
-              ? `${m.freeMb ?? "?"} MB free / ${m.totalMb} MB total`
-              : "—",
-        }),
-      ])
-    );
-    if (native.error) deviceSection.append(el("p", { class: "model-issues", text: native.error }));
-  }
-  wrap.append(deviceSection);
-
-  const engineSection = el("div", { class: "section" }, [el("h3", { text: "Inference engine" })]);
+  const runtimeSection = el("div", { class: "section" }, [el("h3", { text: "Runtime" })]);
   if (!engine) {
-    engineSection.append(el("p", { class: "hint", text: "Checking native inference status…" }));
+    runtimeSection.append(el("p", { class: "hint", text: "Checking native inference engine…" }));
   } else {
-    engineSection.append(
+    const d = native?.device || {};
+    const m = native?.memory || {};
+    runtimeSection.append(
       el("div", { class: "kv-grid" }, [
         el("span", { text: "Engine" }),
-        el("span", { text: engine.engine || "native" }),
+        el("span", { text: `${engine.engine || "native"} (${engine.backend || "cpu"})` }),
         el("span", { text: "Runtime" }),
-        el("span", { text: engine.runtime || "unknown" }),
+        el("span", { text: `${engine.runtime}${engine.version ? ` · ${engine.version}` : ""}` }),
         el("span", { text: "Status" }),
         el("span", { text: engine.status || "idle" }),
         el("span", { text: "Model" }),
         el("span", { text: engine.modelId || "none loaded" }),
+        el("span", { text: "Context" }),
+        el("span", { text: engine.contextSize ? `${engine.contextSize} tokens` : "—" }),
+        el("span", { text: "Threads" }),
+        el("span", { text: engine.threads ? String(engine.threads) : "—" }),
+        el("span", { text: "Device" }),
+        el("span", { text: [d.manufacturer, d.model].filter(Boolean).join(" ") || "—" }),
+        el("span", { text: "Free RAM" }),
+        el("span", { text: m.freeMb != null ? `${m.freeMb} MB / ${m.totalMb} MB` : "—" }),
+        el("span", { text: "Models folder" }),
+        el("span", { class: "mono", text: state.nativeModelsDir || "app-private storage" }),
       ])
     );
-    if (engine.runtimeError || engine.error) {
-      engineSection.append(
+    if (engine.runtime !== "available" && (engine.runtimeError || engine.error)) {
+      runtimeSection.append(
         el("p", { class: "model-issues", text: engine.runtimeError || engine.error })
       );
     }
   }
-  engineSection.append(
-    el("p", {
-      class: "hint",
-      text:
-        "Next step (Phase 2): build llama.cpp for arm64-v8a/armeabi-v7a, implement RajAINativePlugin.loadModel/generateResponse via JNI, and stream tokens to this screen. Model download/import on Android is not wired up yet.",
-    }),
+  runtimeSection.append(
     el("div", { class: "btn-row" }, [
       el("button", {
         class: "btn",
@@ -253,11 +314,46 @@ function nativeModelManager(app) {
         onClick: async () => {
           await app.refreshNativeRuntime();
           await app.refreshLocalStatus({ rerender: true });
+          await app.loadNativeModels();
         },
       }),
     ])
   );
-  wrap.append(engineSection);
+  wrap.append(runtimeSection);
+
+  const installed = el("div", { class: "section" }, [el("h3", { text: "Installed models" })]);
+  const models = state.nativeModels || [];
+  if (!models.length) {
+    installed.append(
+      el("p", {
+        class: "hint",
+        text: "No GGUF models on this device yet. Import a .gguf file (for example a small Q4_K_M model) to get started.",
+      })
+    );
+  } else {
+    for (const model of models) installed.append(nativeModelCard(app, model));
+  }
+  installed.append(
+    el("div", { class: "btn-row" }, [
+      el(
+        "button",
+        {
+          class: "btn primary",
+          type: "button",
+          text: state.nativeImporting ? "Importing…" : "Import GGUF model",
+          disabled: state.nativeImporting,
+          onClick: () => app.importNativeModel(),
+        },
+        [iconEl("upload", 15)]
+      ),
+    ]),
+    el("p", {
+      class: "hint",
+      text:
+        "Imports are copied into the app's private storage. Large models (1–4 GB) take a while and need enough free space and RAM. Models are never downloaded automatically.",
+    })
+  );
+  wrap.append(installed);
 
   return wrap;
 }

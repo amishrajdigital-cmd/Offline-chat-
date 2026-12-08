@@ -3,13 +3,24 @@ apply plugin: 'kotlin-android'
 
 android {
     namespace = "com.amishraj.rajai"
+    ndkVersion "28.2.13676358"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
         applicationId "com.amishraj.rajai"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode 2
+        versionName "2.0"
+        ndk {
+            // Prioritise arm64-v8a (all modern Android phones) to keep the APK small.
+            abiFilters 'arm64-v8a'
+        }
+        externalNativeBuild {
+            cmake {
+                arguments "-DANDROID_STL=c++_static"
+                cppFlags "-std=c++17 -O2"
+            }
+        }
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -19,6 +30,17 @@ android {
     }
     kotlinOptions {
         jvmTarget = '21'
+    }
+    externalNativeBuild {
+        cmake {
+            path file("src/main/cpp/CMakeLists.txt")
+            version "3.22.1"
+        }
+    }
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging = false
+        }
     }
     buildTypes {
         release {

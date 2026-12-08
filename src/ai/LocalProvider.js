@@ -40,6 +40,8 @@ export class LocalProvider extends BaseProvider {
       temperature: Number.isFinite(Number(this.config.temperature))
         ? Number(this.config.temperature)
         : 0.7,
+      topP: Number.isFinite(Number(this.config.topP)) ? Number(this.config.topP) : 0.9,
+      topK: Number(this.config.topK) || 40,
     };
   }
 

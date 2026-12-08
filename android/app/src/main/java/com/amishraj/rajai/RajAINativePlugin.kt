@@ -1,47 +1,128 @@
 package com.amishraj.rajai
 
+import android.app.Activity
 import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
+import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * RajAINative — Capacitor bridge for on-device AI.
+ * RajAINative — Capacitor bridge for on-device llama.cpp inference.
  *
- * This file is the CONTRACT between the web app and future native inference.
- * The JavaScript side lives in src/services/nativeBridge.js and mirrors every
- * method below.
+ * Native work runs on a single background executor, so only one model can be
+ * loaded and only one generation can run at a time (low-memory friendly).
+ * Tokens are streamed to JS as `generationToken` events tagged with requestId.
  *
- * STATUS (Phase 1):
- *  - Device/memory/status methods are implemented with real Android APIs.
- *  - loadModel / unloadModel / generateResponse are NOT implemented yet:
- *    llama.cpp (libllama + libggml) has not been compiled into the APK and no
- *    JNI wrapper exists. They reject with NOT_IMPLEMENTED instead of pretending
- *    to run a model. No simulated output is ever produced.
- *
- * Phase 2 plan:
- *  1. Build llama.cpp for arm64-v8a / armeabi-v7a with the NDK and add the
- *     prebuilt .so files under src/main/jniLibs/<abi>/.
- *  2. Add a JNI wrapper (native-lib.cpp) exposing load_model / generate /
- *     cancel over a request id.
- *  3. Implement the three methods below using that wrapper, emitting
- *     `generationToken` and `generationStatus` events tagged with requestId.
+ * If the native library is missing or llama.cpp fails, calls reject with a
+ * clear error. Responses are never simulated and never sent to a remote API.
  */
 @CapacitorPlugin(name = "RajAINative")
 class RajAINativePlugin : Plugin() {
 
     companion object {
-        private const val TAG = "RajAINative"
-        private const val NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
         private const val MIB = 1024L * 1024L
+        private const val MODELS_DIR = "models"
+        private const val MAX_CONTEXT = 8192
+        private const val MIN_CONTEXT = 256
     }
 
-    /** Real device facts reported by the Android platform. */
+    private val executor = Executors.newSingleThreadExecutor()
+    private val generating = AtomicBoolean(false)
+
+    @Volatile private var status: String = "idle"
+    @Volatile private var loadedModel: File? = null
+    @Volatile private var loadedContext: Int = 0
+    @Volatile private var loadedThreads: Int = 0
+    @Volatile private var lastError: String? = null
+
+    private fun modelsDir(): File {
+        val dir = File(context.filesDir, MODELS_DIR)
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun safeModelFile(id: String): File? {
+        val clean = id.substringAfterLast('/').substringAfterLast('\\')
+        if (clean.isEmpty() || clean.contains("..")) return null
+        val file = File(modelsDir(), if (clean.endsWith(".gguf")) clean else "$clean.gguf")
+        val canonical = file.canonicalFile
+        return if (canonical.parentFile == modelsDir().canonicalFile) canonical else null
+    }
+
+    private fun modelIdFor(file: File): String = file.name.removeSuffix(".gguf")
+
+    private fun onMain(block: () -> Unit) {
+        val activity = activity
+        if (activity != null) activity.runOnUiThread(block) else block()
+    }
+
+    private fun emitStatus() {
+        val event = JSObject()
+        event.put("status", status)
+        event.put("modelId", loadedModel?.let { modelIdFor(it) })
+        event.put("busy", generating.get() || status == "loading")
+        notifyListeners("modelStatus", event)
+    }
+
+    private fun memoryInfo(): ActivityManager.MemoryInfo {
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        return ActivityManager.MemoryInfo().also { manager.getMemoryInfo(it) }
+    }
+
+    private fun modelJson(file: File): JSObject {
+        val info = GgufInfo.read(file)
+        val json = JSObject()
+        json.put("id", modelIdFor(file))
+        json.put("filename", file.name)
+        json.put("fileSizeBytes", file.length())
+        json.put("valid", info.valid)
+        json.put("compatible", info.compatible)
+        json.put("version", info.version)
+        json.put("architecture", info.architecture)
+        json.put("name", info.name)
+        json.put("quantization", info.quantization)
+        json.put("contextLength", info.contextLength)
+        json.put("blockCount", info.blockCount)
+        json.put("headCount", info.headCount)
+        json.put("headCountKv", info.headCountKv)
+        json.put("embeddingLength", info.embeddingLength)
+        json.put("loaded", loadedModel?.canonicalPath == file.canonicalPath)
+
+        val issues = JSArray()
+        if (!info.valid) issues.put(info.error ?: "Invalid GGUF file")
+        if (info.valid && !info.compatible) {
+            issues.put("Unsupported architecture: ${info.architecture.ifEmpty { "unknown" }}")
+        }
+        json.put("issues", issues)
+
+        val warnings = JSArray()
+        if (info.contextLength in 1..2047) warnings.put("Small training context (${info.contextLength})")
+        json.put("warnings", warnings)
+
+        val need = GgufInfo.estimateMemoryBytes(info, file.length(), 2048)
+        val memory = JSObject()
+        memory.put("totalBytes", need)
+        memory.put("totalMb", need / MIB)
+        json.put("memory", memory)
+        return json
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Device / runtime                                                   */
+    /* ------------------------------------------------------------------ */
+
     @PluginMethod
     fun getDeviceInfo(call: PluginCall) {
         val info = JSObject()
@@ -58,87 +139,420 @@ class RajAINativePlugin : Plugin() {
         call.resolve(info)
     }
 
-    /** Free/total RAM from ActivityManager (used for model-fit checks). */
     @PluginMethod
     fun getAvailableMemory(call: PluginCall) {
         try {
-            val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            val memoryInfo = ActivityManager.MemoryInfo()
-            manager.getMemoryInfo(memoryInfo)
+            val mem = memoryInfo()
             val info = JSObject()
-            info.put("totalMb", memoryInfo.totalMem / MIB)
-            info.put("freeMb", memoryInfo.availMem / MIB)
-            info.put("lowMemory", memoryInfo.lowMemory)
+            info.put("totalMb", mem.totalMem / MIB)
+            info.put("freeMb", mem.availMem / MIB)
+            info.put("lowMemory", mem.lowMemory)
+            info.put("thresholdMb", mem.threshold / MIB)
             call.resolve(info)
         } catch (err: Exception) {
             call.reject("Could not read memory info: ${err.message}", "MEMORY_UNAVAILABLE")
         }
     }
 
-    /** No model is loaded because native inference is not integrated yet. */
+    @PluginMethod
+    fun getInferenceStatus(call: PluginCall) {
+        val available = NativeInference.available()
+        val info = JSObject()
+        info.put("runtime", if (available) "available" else "unavailable")
+        info.put(
+            "runtimeError",
+            if (available) null as String? else (NativeInference.loadError ?: "Native library not loaded")
+        )
+        info.put("status", status)
+        info.put("busy", generating.get() || status == "loading")
+        info.put("modelId", loadedModel?.let { modelIdFor(it) })
+        info.put("contextSize", if (loadedContext > 0) loadedContext else null)
+        info.put("threads", if (loadedThreads > 0) loadedThreads else null)
+        info.put("error", lastError)
+        info.put("backend", if (available) "cpu" else null)
+        info.put("version", if (available) NativeInference.nativeVersion() else null)
+        call.resolve(info)
+    }
+
     @PluginMethod
     fun getModelStatus(call: PluginCall) {
-        val status = JSObject()
-        status.put("modelId", null as String?)
-        status.put("loaded", false)
-        status.put("path", null as String?)
-        status.put("fileSizeBytes", 0)
-        status.put("contextSize", 0)
-        call.resolve(status)
-    }
-
-    /** Interface only — llama.cpp is not linked into the app yet. */
-    @PluginMethod
-    fun loadModel(call: PluginCall) {
-        call.reject(
-            "Native model loading is not implemented yet. llama.cpp has not been integrated into the Android app.",
-            NOT_IMPLEMENTED
-        )
-    }
-
-    /** Interface only — nothing is loaded, so there is nothing to unload. */
-    @PluginMethod
-    fun unloadModel(call: PluginCall) {
-        call.reject(
-            "Native model unloading is not implemented yet. llama.cpp has not been integrated into the Android app.",
-            NOT_IMPLEMENTED
-        )
-    }
-
-    /**
-     * Interface only. When implemented, stream tokens via notifyListeners(
-     * "generationToken", { requestId, token }) and finish with a JSObject
-     * { content, tokens, ms, cancelled }.
-     */
-    @PluginMethod
-    fun generateResponse(call: PluginCall) {
-        call.reject(
-            "On-device generation is not implemented yet. llama.cpp has not been integrated into the Android app.",
-            NOT_IMPLEMENTED
-        )
-    }
-
-    /** No generation can be running, so report truthfully that nothing was cancelled. */
-    @PluginMethod
-    fun cancelGeneration(call: PluginCall) {
+        val file = loadedModel
         val result = JSObject()
-        result.put("cancelled", false)
-        result.put("reason", "Native inference is not implemented yet.")
+        result.put("modelId", file?.let { modelIdFor(it) })
+        result.put("loaded", file != null)
+        result.put("path", file?.absolutePath)
+        result.put("fileSizeBytes", file?.length() ?: 0L)
+        result.put("contextSize", loadedContext)
         call.resolve(result)
     }
 
-    /** Truthful runtime status: the engine is not available in Phase 1. */
     @PluginMethod
-    fun getInferenceStatus(call: PluginCall) {
-        val status = JSObject()
-        status.put("runtime", "unavailable")
-        status.put("runtimeError", "Native llama.cpp engine is not integrated yet.")
-        status.put("status", "idle")
-        status.put("busy", false)
-        status.put("modelId", null as String?)
-        status.put("error", null as String?)
-        status.put("backend", null as String?)
-        status.put("version", null as String?)
-        call.resolve(status)
+    fun getModelInfo(call: PluginCall) {
+        val file = loadedModel
+        if (file == null) {
+            call.resolve(JSObject())
+            return
+        }
+        val result = modelJson(file)
+        try {
+            val native = JSONObject(NativeInference.nativeModelInfo())
+            for (key in native.keys()) result.put(key, native.get(key))
+        } catch (_: Exception) {
+            /* native details are best-effort */
+        }
+        call.resolve(result)
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Model management (app-private storage)                             */
+    /* ------------------------------------------------------------------ */
+
+    @PluginMethod
+    fun listModels(call: PluginCall) {
+        val models = JSArray()
+        val files = modelsDir().listFiles { f -> f.isFile && f.name.endsWith(".gguf") } ?: emptyArray()
+        files.sortedBy { it.name.lowercase() }.forEach { models.put(modelJson(it)) }
+        val result = JSObject()
+        result.put("models", models)
+        result.put("modelsDir", modelsDir().absolutePath)
+        call.resolve(result)
+    }
+
+    @PluginMethod
+    fun deleteModel(call: PluginCall) {
+        val id = call.getString("modelId") ?: call.getString("id")
+        if (id.isNullOrBlank()) {
+            call.reject("modelId is required", "BAD_REQUEST")
+            return
+        }
+        val file = safeModelFile(id)
+        if (file == null || !file.exists()) {
+            call.reject("Model not found", "MODEL_NOT_FOUND")
+            return
+        }
+        if (loadedModel?.canonicalPath == file.canonicalPath) {
+            call.reject("Unload the model before deleting it", "MODEL_LOADED")
+            return
+        }
+        if (!file.delete()) {
+            call.reject("Could not delete model file", "DELETE_FAILED")
+            return
+        }
+        val result = JSObject()
+        result.put("deleted", true)
+        result.put("modelId", id)
+        call.resolve(result)
+    }
+
+    @PluginMethod
+    fun pickModel(call: PluginCall) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/octet-stream", "application/gguf"))
+        }
+        startActivityForResult(call, intent, "handlePickedModel")
+    }
+
+    @ActivityCallback
+    fun handlePickedModel(call: PluginCall?, result: androidx.activity.result.ActivityResult) {
+        if (call == null) return
+        if (result.resultCode != Activity.RESULT_OK) {
+            call.reject("Model import cancelled", "CANCELLED")
+            return
+        }
+        val uri: Uri? = result.data?.data
+        if (uri == null) {
+            call.reject("No file selected", "NO_FILE")
+            return
+        }
+        executor.execute {
+            try {
+                val imported = importUri(uri)
+                onMain { call.resolve(imported) }
+            } catch (err: Exception) {
+                onMain { call.reject(err.message ?: "Import failed", "IMPORT_FAILED") }
+            }
+        }
+    }
+
+    private fun importUri(uri: Uri): JSObject {
+        val resolver = context.contentResolver
+        val displayName = queryDisplayName(uri) ?: "model-${System.currentTimeMillis()}.gguf"
+        val baseName = displayName.substringAfterLast('/').substringAfterLast('\\')
+        val safeName = baseName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifEmpty { "model.gguf" }
+        val targetName = if (safeName.endsWith(".gguf")) safeName else "$safeName.gguf"
+
+        val temp = File(context.cacheDir, "import-${System.currentTimeMillis()}.part")
+        resolver.openInputStream(uri)?.use { input ->
+            temp.outputStream().use { out ->
+                val buffer = ByteArray(1 shl 20)
+                var received = 0L
+                var lastEmit = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    out.write(buffer, 0, read)
+                    received += read
+                    if (received - lastEmit >= 2L * MIB) {
+                        lastEmit = received
+                        val progress = JSObject()
+                        progress.put("received", received)
+                        onMain { notifyListeners("importProgress", progress) }
+                    }
+                }
+            }
+        } ?: throw IllegalStateException("Could not open selected file")
+
+        if (!GgufInfo.isGgufFile(temp)) {
+            temp.delete()
+            throw IllegalArgumentException("Selected file is not a valid GGUF model")
+        }
+        val info = GgufInfo.read(temp)
+        if (!info.valid) {
+            temp.delete()
+            throw IllegalArgumentException(info.error ?: "Invalid GGUF model")
+        }
+
+        var destination = File(modelsDir(), targetName)
+        var counter = 1
+        while (destination.exists()) {
+            destination = File(modelsDir(), "${targetName.removeSuffix(".gguf")}-$counter.gguf")
+            counter++
+        }
+        if (!temp.renameTo(destination)) {
+            temp.copyTo(destination, overwrite = true)
+            temp.delete()
+        }
+        return modelJson(destination)
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        return try {
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Loading / unloading                                                */
+    /* ------------------------------------------------------------------ */
+
+    @PluginMethod
+    fun loadModel(call: PluginCall) {
+        if (!NativeInference.available()) {
+            call.reject(
+                NativeInference.loadError ?: "Native llama.cpp library is not available",
+                "RUNTIME_UNAVAILABLE"
+            )
+            return
+        }
+        val id = call.getString("modelId") ?: call.getString("id")
+        if (id.isNullOrBlank()) {
+            call.reject("modelId is required", "BAD_REQUEST")
+            return
+        }
+        val file = safeModelFile(id)
+        if (file == null || !file.exists()) {
+            call.reject("Model not found: $id", "MODEL_NOT_FOUND")
+            return
+        }
+
+        val info = GgufInfo.read(file)
+        if (!info.valid) {
+            call.reject(info.error ?: "Invalid GGUF model", "INVALID_MODEL")
+            return
+        }
+        if (!info.compatible) {
+            call.reject("Unsupported model architecture: ${info.architecture}", "UNSUPPORTED_MODEL")
+            return
+        }
+
+        val contextSize = (call.getInt("contextSize") ?: 2048).coerceIn(MIN_CONTEXT, MAX_CONTEXT)
+        val threads = (call.getInt("threads") ?: 2)
+            .coerceIn(1, Runtime.getRuntime().availableProcessors())
+        val need = GgufInfo.estimateMemoryBytes(info, file.length(), contextSize)
+        val mem = memoryInfo()
+        val budget = (mem.availMem * 0.85).toLong()
+        if (need > budget) {
+            call.reject(
+                "Not enough memory: need ~${need / MIB} MB, ${mem.availMem / MIB} MB free",
+                "INSUFFICIENT_MEMORY"
+            )
+            return
+        }
+
+        status = "loading"
+        lastError = null
+        emitStatus()
+
+        executor.execute {
+            try {
+                val ok = NativeInference.nativeLoadModel(file.absolutePath, contextSize, threads, 0)
+                if (!ok) throw IllegalStateException("Native loader returned false")
+                loadedModel = file
+                loadedContext = contextSize
+                loadedThreads = threads
+                status = "ready"
+                val result = modelJson(file)
+                onMain {
+                    emitStatus()
+                    call.resolve(result)
+                }
+            } catch (err: Throwable) {
+                lastError = err.message
+                status = "error"
+                loadedModel = null
+                onMain {
+                    emitStatus()
+                    call.reject(err.message ?: "Model load failed", "LOAD_FAILED")
+                }
+            }
+        }
+    }
+
+    @PluginMethod
+    fun unloadModel(call: PluginCall) {
+        if (generating.get()) {
+            call.reject("Cannot unload while generating", "BUSY")
+            return
+        }
+        executor.execute {
+            try {
+                if (NativeInference.available()) NativeInference.nativeUnloadModel()
+                loadedModel = null
+                loadedContext = 0
+                loadedThreads = 0
+                status = "idle"
+                val result = JSObject()
+                result.put("unloaded", true)
+                onMain {
+                    emitStatus()
+                    call.resolve(result)
+                }
+            } catch (err: Throwable) {
+                onMain { call.reject(err.message ?: "Unload failed", "UNLOAD_FAILED") }
+            }
+        }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Generation                                                         */
+    /* ------------------------------------------------------------------ */
+
+    @PluginMethod
+    fun generateResponse(call: PluginCall) {
+        if (!NativeInference.available()) {
+            call.reject(NativeInference.loadError ?: "Native runtime unavailable", "RUNTIME_UNAVAILABLE")
+            return
+        }
+        if (loadedModel == null) {
+            call.reject("No model is loaded", "NO_MODEL")
+            return
+        }
+        if (!generating.compareAndSet(false, true)) {
+            call.reject("A generation is already running", "BUSY")
+            return
+        }
+
+        val requestId = call.getString("requestId") ?: "gen-${System.currentTimeMillis()}"
+        val messages = call.getArray("messages") ?: JSArray()
+        val roles = ArrayList<String>()
+        val contents = ArrayList<String>()
+        try {
+            for (i in 0 until messages.length()) {
+                val msg = messages.getJSONObject(i)
+                roles.add(msg.optString("role", "user"))
+                contents.add(msg.optString("content", ""))
+            }
+        } catch (_: Exception) {
+            generating.set(false)
+            call.reject("Invalid messages payload", "BAD_REQUEST")
+            return
+        }
+        if (contents.isEmpty()) {
+            generating.set(false)
+            call.reject("No messages provided", "BAD_REQUEST")
+            return
+        }
+
+        val maxTokens = (call.getInt("maxTokens") ?: 512).coerceIn(1, 4096)
+        val temperature = call.getFloat("temperature") ?: 0.7f
+        val topP = call.getFloat("topP") ?: 0.9f
+        val topK = call.getInt("topK") ?: 40
+        val seed = (call.getInt("seed") ?: -1).let {
+            if (it >= 0) it else (System.nanoTime() and 0x7fffffff).toInt()
+        }
+
+        status = "generating"
+        val startEvent = JSObject()
+        startEvent.put("requestId", requestId)
+        startEvent.put("status", "generating")
+        onMain {
+            notifyListeners("generationStatus", startEvent)
+            emitStatus()
+        }
+
+        val builder = StringBuilder()
+        val callback = object : NativeInference.TokenCallback {
+            override fun onToken(token: String) {
+                builder.append(token)
+                val event = JSObject()
+                event.put("requestId", requestId)
+                event.put("token", token)
+                onMain { notifyListeners("generationToken", event) }
+            }
+        }
+
+        executor.execute {
+            try {
+                val raw = NativeInference.nativeGenerate(
+                    roles.toTypedArray(), contents.toTypedArray(),
+                    maxTokens, temperature, topP, topK, seed, callback
+                )
+                val stats = JSONObject(raw)
+                if (stats.has("error")) throw IllegalStateException("Native generation failed")
+                val result = JSObject()
+                result.put("content", builder.toString())
+                result.put("model", loadedModel?.let { modelIdFor(it) })
+                result.put("tokens", stats.optInt("tokens", 0))
+                result.put("ms", stats.optLong("ms", 0))
+                result.put("cancelled", stats.optBoolean("cancelled", false))
+                status = "ready"
+                onMain {
+                    val done = JSObject()
+                    done.put("requestId", requestId)
+                    done.put("status", "ready")
+                    notifyListeners("generationStatus", done)
+                    emitStatus()
+                    call.resolve(result)
+                }
+            } catch (err: Throwable) {
+                lastError = err.message
+                status = "ready"
+                onMain {
+                    emitStatus()
+                    call.reject(err.message ?: "Generation failed", "GENERATION_FAILED")
+                }
+            } finally {
+                generating.set(false)
+            }
+        }
+    }
+
+    @PluginMethod
+    fun cancelGeneration(call: PluginCall) {
+        val requestId = call.getString("requestId")
+        val cancelled = if (NativeInference.available()) NativeInference.nativeCancel() else false
+        val result = JSObject()
+        result.put("cancelled", cancelled)
+        result.put("requestId", requestId)
+        call.resolve(result)
     }
 }

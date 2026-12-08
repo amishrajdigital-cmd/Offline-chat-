@@ -66,7 +66,8 @@ export function Settings(app) {
   localModelSelect.append(
     el("option", { value: "", text: "— No local model selected —" })
   );
-  for (const model of state.localModels || []) {
+  const availableModels = isNativePlatform() ? state.nativeModels || [] : state.localModels || [];
+  for (const model of availableModels) {
     localModelSelect.append(
       el("option", {
         value: model.id,

@@ -2,8 +2,9 @@
 
 RAJ AI is a local-first, offline-capable AI assistant. Conversations are stored
 on-device with IndexedDB, the app shell works offline after the first visit, and
-inference runs **on the server with llama.cpp** against real GGUF model files —
-no simulated answers, and no silent fallback to a remote API.
+inference runs **with llama.cpp** against real GGUF model files — on the Node
+server for the web build, and **natively on-device (JNI/NDK)** inside the Android
+app. No simulated answers, and no silent fallback to a remote API.
 
 > RAJ AI does **not** fake AI responses. If no model is loaded, it says so. In
 > offline mode the browser talks only to `/api/local/chat`; it never silently
@@ -19,6 +20,9 @@ no simulated answers, and no silent fallback to a remote API.
 - **Built-in local inference** via `node-llama-cpp` (llama.cpp) with real GGUF
   models: download from a curated catalog, import a local `.gguf`, load/unload,
   stream tokens, and cancel generation.
+- **Real on-device inference in the Android app** via a bundled llama.cpp
+  (`librajai_llama.so`, arm64-v8a) and a Kotlin JNI bridge — import a GGUF into
+  app-private storage, load it, and stream tokens without any server.
 - Model manager UI with runtime/backend info, compatibility and RAM checks,
   download progress, and per-model context/thread tuning.
 - Modular AI provider architecture (`remote` for an external [OI]-compatible
@@ -54,6 +58,8 @@ models/                   GGUF model files (gitignored)
 tests/                    Node test-runner unit tests
 capacitor.config.json     Capacitor app id / name / webDir / scheme
 android/                  Native Android project (package com.amishraj.rajai)
+  app/src/main/cpp/       JNI engine + pinned llama.cpp (CMake/FetchContent)
+  app/src/main/java/.../   Kotlin plugin, JNI wrapper, GGUF parser
 ```
 
 ### Local inference request flow
@@ -154,9 +160,16 @@ npm run cap:open       # open android/ in Android Studio
 npm run android:debug  # cd android && ./gradlew assembleDebug
 ```
 
-Building an APK requires a JDK 21 and the Android SDK (compileSdk 36). Those are
-not installed in this sandbox, so no APK is produced here — the project is
-generated and synced but not compiled.
+Building an APK requires JDK 21 and the Android SDK/NDK. In this sandbox those
+were installed (JDK 21, SDK platform 36, build-tools 36.0.0, CMake 3.22.1, NDK
+28.2.13676358) and a debug APK **is** built:
+
+```bash
+npm run android:debug   # → android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+The APK is ~11 MB and contains only `lib/arm64-v8a/librajai_llama.so` (stripped
+to ~6.8 MB); llama.cpp is statically linked, so no extra `.so` files ship.
 
 | Setting        | Value                    |
 | -------------- | ------------------------ |
@@ -164,6 +177,7 @@ generated and synced but not compiled.
 | Application ID | `com.amishraj.rajai`     |
 | minSdk         | 24                       |
 | target/compile | 36                       |
+| ABI            | `arm64-v8a`              |
 | WebView scheme | `https`                  |
 
 Permissions: only `INTERNET` (optional online AI) and `ACCESS_NETWORK_STATE`.
@@ -174,32 +188,67 @@ Cleartext HTTP is disabled; the Android WebView origin is `https://localhost`.
 ```
 android/app/src/main/
   AndroidManifest.xml
+  cpp/
+    CMakeLists.txt             pins llama.cpp v1.1.1 (FetchContent + SHA256)
+    rajai_llama.cpp            JNI engine: load/generate/cancel, chat template
   java/com/amishraj/rajai/
     MainActivity.java          registers RajAINativePlugin
-    RajAINativePlugin.kt       Kotlin Capacitor plugin (native bridge)
+    RajAINativePlugin.kt       Capacitor plugin (native bridge)
+    NativeInference.kt         System.loadLibrary + JNI declarations
+    GgufInfo.kt                GGUF header/metadata parser + memory estimate
   res/                         app name, icons, splash, theme
   assets/public/               web build copied by `cap sync`
 ```
 
-### Native bridge status (important)
+### Native engine (llama.cpp)
 
-`RajAINativePlugin.kt` implements the interface but **llama.cpp is not integrated
-yet**:
+llama.cpp is vendored by CMake `FetchContent` and pinned to **v1.1.1**
+(commit `1579b02545274244eb159d204218d8dfab37baf0`, tarball SHA256
+`4dbb399c78926173db017bf6305c2293193d6701def327ecb886790ec8016862`). It is built
+CPU-only, statically linked into `librajai_llama.so`. Because Bionic lacks
+`posix_madvise`, the `llama` target maps `posix_madvise`/`POSIX_MADV_*` onto
+`madvise`/`MADV_*`. `-O2` is forced for the `llama`/`ggml` targets even in Debug
+builds so inference is usable.
 
-| Method                | Status                                        |
-| --------------------- | --------------------------------------------- |
-| `getDeviceInfo`       | implemented (real Android `Build` data)       |
-| `getAvailableMemory`  | implemented (real `ActivityManager` data)     |
-| `getModelStatus`      | implemented (reports no model)                |
-| `getInferenceStatus`  | implemented (reports runtime unavailable)     |
-| `loadModel`           | interface only — rejects `NOT_IMPLEMENTED`     |
-| `unloadModel`         | interface only — rejects `NOT_IMPLEMENTED`     |
-| `generateResponse`    | interface only — rejects `NOT_IMPLEMENTED`     |
-| `cancelGeneration`    | implemented safely (reports `cancelled: false`)|
+Exported JNI methods (`llvm-nm` verified):
 
-The JavaScript side (`src/services/nativeBridge.js`) never simulates tokens: if
-the plugin rejects or is missing, inference fails with a clear error. Remote AI
-stays a separate provider and is never used as a silent fallback.
+| JNI method           | Purpose                                             |
+| -------------------- | --------------------------------------------------- |
+| `nativeInit`         | one-time `llama_backend_init`                       |
+| `nativeVersion`      | llama.cpp build/version string                      |
+| `nativeLoadModel`    | load a GGUF with context/thread/GPU options         |
+| `nativeUnloadModel`  | free model + context                                |
+| `nativeIsLoaded`     | loaded-state check                                  |
+| `nativeModelInfo`    | JSON: model/context/params                          |
+| `nativeStatus`       | JSON: runtime + loaded state                        |
+| `nativeCancel`       | set the cancel flag for the active generation       |
+| `nativeGenerate`     | build prompt, decode, stream UTF-8 tokens to Kotlin |
+
+### Native bridge status
+
+`RajAINativePlugin.kt` is fully implemented against the JNI engine:
+
+| Method                | Status                                                       |
+| --------------------- | ------------------------------------------------------------ |
+| `getDeviceInfo`       | implemented (real Android `Build` data)                      |
+| `getAvailableMemory`  | implemented (real `ActivityManager` data)                    |
+| `getModelStatus`      | implemented (real loaded-model state)                        |
+| `getInferenceStatus`  | implemented (real runtime/version from `nativeVersion`)      |
+| `getModelInfo`        | implemented (GGUF header parse)                              |
+| `listModels`          | implemented (scans `filesDir/models`)                        |
+| `pickModel`           | implemented (`ACTION_OPEN_DOCUMENT`, GGUF validation, copy)  |
+| `deleteModel`         | implemented (path-traversal guarded)                         |
+| `loadModel`           | implemented (real llama.cpp load, memory guard)              |
+| `unloadModel`         | implemented (refused while generating)                       |
+| `generateResponse`    | implemented (streams `generationToken`/`generationStatus`)   |
+| `cancelGeneration`    | implemented (atomic cancel flag)                             |
+
+Model import validates the GGUF magic and architecture before copying the file
+into app-private storage (`filesDir/models`). A load is refused if the estimated
+model size exceeds ~85% of available memory, and load/unload while busy are
+rejected with clear errors. The JS side (`src/services/nativeBridge.js`) never
+simulates tokens: if the plugin rejects or is missing, inference fails with a
+clear error. Remote AI stays a separate provider and is never a silent fallback.
 
 ### Hybrid inference architecture
 
@@ -207,7 +256,7 @@ stays a separate provider and is never used as a silent fallback.
 LocalProvider
    └─ InferenceEngine (src/ai/inference/)
         ├─ HttpInferenceEngine   → /api/local/* (Node + llama.cpp, web/server)
-        └─ NativeInferenceEngine → RajAINative plugin (Android, Phase 2)
+        └─ NativeInferenceEngine → RajAINative plugin → JNI llama.cpp (Android)
 RemoteProvider → /api/chat → server-side AI_API_KEY (never exposed)
 ```
 
@@ -218,13 +267,24 @@ The engine is selected by `runtime: "auto" | "http" | "native"` in Settings
 
 The Android WebView has no bundled Node server. For optional remote AI (or HTTP
 local inference), set the **RAJ AI backend URL** in Android Settings → Server;
-API keys remain on that backend (`AI_API_KEY`), never in the app.
+API keys remain on that backend (`AI_API_KEY`), never in the app. On-device local
+inference needs no backend at all.
 
 ## Tests
 
 ```bash
-npm test
+npm test                     # 45 Node unit tests (web + JS engine boundary)
 ```
+
+Android instrumentation tests (require a connected device/emulator):
+
+```bash
+cd android && ./gradlew connectedDebugAndroidTest
+```
+
+`android/app/src/androidTest/.../NativeEngineTest.kt` checks that the native
+library loads, reports a version, and exposes its API. Token-generation tests
+skip gracefully when no GGUF is present on the device.
 
 ## Offline behaviour
 
@@ -235,40 +295,54 @@ npm test
 - Conversations and messages remain readable and editable offline. With a model
   loaded, local inference keeps working without internet access.
 
-## Android integration (on-device)
+## Android on-device inference (implemented)
 
-The current Node server provides local inference for the web app on a host
-machine. Shipping real on-device inference inside an Android APK requires
-wrapping the same llama.cpp engine natively; two viable paths:
+On-device inference is live: llama.cpp v1.1.1 is compiled into
+`librajai_llama.so` for `arm64-v8a` and driven through a Kotlin JNI bridge, so
+the Android app runs GGUF models with no server and no network.
 
-1. **llama.cpp `.so` via JNI/NDK** — build `libllama`/`libggml` for Android
-   ABIs (`arm64-v8a`, `armeabi-v7a`) and expose a small JNI bridge
-   (`loadModel`, `generate`, `cancel`). Ship the GGUF in app-private storage
-   (`context.getFilesDir()`), or download on first run. Stream tokens to a
-   WebView/Capacitor bridge that replaces `LocalProvider`'s HTTP call.
-2. **llama.cpp server on localhost** — bundle a `llama-server` binary, run it on
-   `127.0.0.1` inside the app, and point the WebView's local provider at it. The
-   existing `/api/local/chat` client contract maps almost directly.
+Flow: `LocalProvider` → `NativeInferenceEngine` → `RajAINativePlugin.kt` →
+`NativeInference.kt` → `librajai_llama.so` (`nativeGenerate`). Tokens are streamed
+back as `generationToken` events; Stop calls `nativeCancel`.
+
+Model files: import a `.gguf` via **Settings → Local model → Import** (uses the
+system document picker). Files are validated (GGUF magic + architecture) and
+copied to app-private storage (`filesDir/models`); no model ships inside the APK.
 
 Low-memory guidance for phones: Q4_K_M quantisation, 0.5B–1.5B parameter models,
-context 1024–2048, 1–2 threads, memory-mapped weights, and a single sequence.
+context 1024–2048, 1–2 threads, memory-mapped weights, and a single sequence. The
+plugin refuses to load a model estimated to exceed ~85% of available RAM.
+
+### Verification status
+
+- **Native compilation:** verified — `assembleDebug` produced `app-debug.apk`
+  (arm64-v8a, ~11 MB) with the JNI symbols present.
+- **Real inference:** verified on the host — the same llama.cpp v1.1.1 and the
+  same prompt/sampling path used by the JNI code generated real tokens from
+  `SmolLM2-135M-Instruct-Q4_K_M.gguf` (11 tokens, exit 0).
+- **On-device generation:** not executed in this sandbox — there is no KVM and no
+  ARM device, and an arm64 `.so` cannot run on the x86_64 host. Run
+  `connectedDebugAndroidTest` (or install the APK) on a real arm64 phone to
+  confirm end-to-end generation on hardware.
 
 ## Limitations
 
-- On-device inference in this sandbox runs on the Node server via llama.cpp; the
-  web client does not itself run a model in the browser.
-- The Android project is generated and synced, but **no APK has been built** in
-  this environment (no JDK/Android SDK), and llama.cpp is **not** integrated into
-  the Kotlin plugin yet. Native inference does not work until Phase 2.
-- Android model download/import UI is not wired to native storage yet.
+- The web build still runs inference on the Node server; the browser does not run
+  a model in-tab. Native inference is Android-only.
+- On-device token generation was not executed in this sandbox (no KVM/ARM
+  device); compilation, APK packaging, and real GGUF inference on the host were
+  verified, but hardware confirmation is pending.
+- Only `arm64-v8a` is built; add `armeabi-v7a`/`x86_64` filters if needed (each
+  adds a statically linked llama.cpp, growing the APK).
+- Model **download** from the curated catalog is a web/server feature; on Android
+  models are **imported** from device storage (catalog download is not wired to
+  native storage).
 - Service Worker requires a secure context (HTTPS or localhost); it works on the
   preview host and on localhost.
 - Export/import is JSON only. No cloud sync, voice, or multimodal features yet.
 
-## Roadmap (Phase 2+)
+## Roadmap (Phase 3+)
 
-1. Build llama.cpp for Android (`arm64-v8a`, `armeabi-v7a`) with the NDK and add
-   JNI `loadModel` / `generateResponse` / `cancelGeneration`.
-2. Stream tokens from the plugin to `NativeInferenceEngine`.
-3. Native GGUF download/import into app-private storage.
-4. Sign and release the APK, then add voice I/O, tool calling, and sync.
+1. Confirm on-device generation on real arm64 hardware; add `armeabi-v7a`/`x86_64`.
+2. Wire the curated catalog download into native app-private storage.
+3. Sign and release the APK; add voice I/O, tool calling, and sync.

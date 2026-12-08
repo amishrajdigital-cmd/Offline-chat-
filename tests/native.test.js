@@ -153,3 +153,54 @@ test("api base defaults to relative and can be overridden", () => {
     delete globalThis.localStorage;
   }
 });
+
+test("native model management rejects on web instead of faking a model", async () => {
+  const { listNativeModels, pickNativeModel, deleteNativeModel } = await import(
+    "../src/services/nativeBridge.js"
+  );
+  await assert.rejects(() => listNativeModels(), NativeBridgeError);
+  await assert.rejects(() => pickNativeModel(), NativeBridgeError);
+  await assert.rejects(() => deleteNativeModel("m"), NativeBridgeError);
+});
+
+test("NativeInferenceEngine loads a model through the plugin and reports status", async () => {
+  const original = globalThis.Capacitor;
+  const calls = [];
+  const plugin = {
+    loadModel: async (args) => {
+      calls.push(args);
+      return { loaded: true, modelId: args.modelId };
+    },
+    unloadModel: async () => ({ unloaded: true }),
+    getInferenceStatus: async () => ({
+      runtime: "available",
+      status: "ready",
+      busy: false,
+      modelId: "tiny",
+      contextSize: 2048,
+      threads: 2,
+      backend: "cpu",
+      version: "llama.cpp v1.1.1",
+    }),
+    getModelStatus: async () => ({ loaded: true, modelId: "tiny" }),
+  };
+  globalThis.Capacitor = {
+    isNativePlatform: () => true,
+    getPlatform: () => "android",
+    Plugins: { RajAINative: plugin },
+  };
+  try {
+    const engine = new NativeInferenceEngine();
+    assert.equal(await engine.isAvailable(), true);
+    await engine.loadModel({ modelId: "tiny", contextSize: 2048, threads: 2 });
+    assert.deepEqual(calls[0], { modelId: "tiny", contextSize: 2048, threads: 2 });
+    const status = await engine.getStatus();
+    assert.equal(status.runtime, "available");
+    assert.equal(status.status, "ready");
+    assert.equal(status.modelId, "tiny");
+    assert.equal(status.engine, "native");
+  } finally {
+    if (original === undefined) delete globalThis.Capacitor;
+    else globalThis.Capacitor = original;
+  }
+});
