@@ -26,6 +26,7 @@ export const initialState = {
   nativeModels: [],
   nativeModelsDir: null,
   nativeImporting: false,
+  nativeDownload: null,
   localModels: [],
   localCatalog: [],
   download: null,

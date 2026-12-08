@@ -15,6 +15,8 @@ import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -40,6 +42,8 @@ class RajAINativePlugin : Plugin() {
 
     private val executor = Executors.newSingleThreadExecutor()
     private val generating = AtomicBoolean(false)
+    private val downloading = AtomicBoolean(false)
+    private val downloadCancelled = AtomicBoolean(false)
 
     @Volatile private var status: String = "idle"
     @Volatile private var loadedModel: File? = null
@@ -339,6 +343,150 @@ class RajAINativePlugin : Plugin() {
             null
         }
     }
+
+    /**
+     * Download a GGUF model over HTTPS directly into app-private storage.
+     *
+     * This is the only network step in the local-inference path; once the file
+     * is on disk, loading and generation are fully offline. Progress is emitted
+     * as `downloadProgress` events. The file is validated as GGUF before it is
+     * moved out of the cache directory.
+     */
+    @PluginMethod
+    fun downloadModel(call: PluginCall) {
+        val rawUrl = call.getString("url")?.trim()
+        if (rawUrl.isNullOrBlank()) {
+            call.reject("url is required", "BAD_REQUEST")
+            return
+        }
+        val parsed = try {
+            URL(rawUrl)
+        } catch (err: Exception) {
+            call.reject("Invalid URL: ${err.message}", "BAD_REQUEST")
+            return
+        }
+        if (parsed.protocol != "https" && parsed.protocol != "http") {
+            call.reject("Only http(s) URLs are supported", "BAD_REQUEST")
+            return
+        }
+        if (!downloading.compareAndSet(false, true)) {
+            call.reject("A download is already in progress", "BUSY")
+            return
+        }
+        downloadCancelled.set(false)
+
+        val requestedName = call.getString("filename")
+        val targetName = sanitizeModelName(
+            requestedName ?: parsed.path.substringAfterLast('/').ifEmpty { null }
+                ?: "model-${System.currentTimeMillis()}.gguf"
+        )
+
+        val progress = JSObject()
+        progress.put("status", "downloading")
+        progress.put("received", 0L)
+        progress.put("total", 0L)
+        progress.put("percent", 0)
+        onMain { notifyListeners("downloadProgress", progress) }
+
+        executor.execute {
+            val temp = File(context.cacheDir, "download-${System.currentTimeMillis()}.part")
+            var connection: HttpURLConnection? = null
+            try {
+                connection = (parsed.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 30_000
+                    readTimeout = 60_000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "RAJ-AI-Android")
+                    connect()
+                }
+                val code = connection.responseCode
+                if (code !in 200..299) {
+                    throw IllegalStateException("Server returned HTTP $code")
+                }
+                val total = connection.contentLengthLong
+                connection.inputStream.use { input ->
+                    temp.outputStream().use { out ->
+                        val buffer = ByteArray(1 shl 16)
+                        var received = 0L
+                        var lastEmit = 0L
+                        while (true) {
+                            if (downloadCancelled.get()) {
+                                throw DownloadCancelled()
+                            }
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            out.write(buffer, 0, read)
+                            received += read
+                            if (received - lastEmit >= 1L * MIB) {
+                                lastEmit = received
+                                val event = JSObject()
+                                event.put("status", "downloading")
+                                event.put("received", received)
+                                event.put("total", total)
+                                event.put("percent", if (total > 0) ((received * 100) / total).toInt() else 0)
+                                onMain { notifyListeners("downloadProgress", event) }
+                            }
+                        }
+                    }
+                }
+
+                if (!GgufInfo.isGgufFile(temp)) {
+                    throw IllegalArgumentException("Downloaded file is not a valid GGUF model")
+                }
+                val info = GgufInfo.read(temp)
+                if (!info.valid) {
+                    throw IllegalArgumentException(info.error ?: "Invalid GGUF model")
+                }
+
+                var destination = File(modelsDir(), targetName)
+                var counter = 1
+                while (destination.exists()) {
+                    destination = File(modelsDir(), "${targetName.removeSuffix(".gguf")}-$counter.gguf")
+                    counter++
+                }
+                if (!temp.renameTo(destination)) {
+                    temp.copyTo(destination, overwrite = true)
+                    temp.delete()
+                }
+
+                val done = JSObject()
+                done.put("status", "complete")
+                done.put("received", destination.length())
+                done.put("total", destination.length())
+                done.put("percent", 100)
+                val model = modelJson(destination)
+                onMain {
+                    notifyListeners("downloadProgress", done)
+                    call.resolve(model)
+                }
+            } catch (err: DownloadCancelled) {
+                temp.delete()
+                onMain { call.reject("Download cancelled", "CANCELLED") }
+            } catch (err: Throwable) {
+                temp.delete()
+                onMain { call.reject(err.message ?: "Download failed", "DOWNLOAD_FAILED") }
+            } finally {
+                connection?.disconnect()
+                downloading.set(false)
+            }
+        }
+    }
+
+    @PluginMethod
+    fun cancelDownload(call: PluginCall) {
+        downloadCancelled.set(true)
+        val result = JSObject()
+        result.put("cancelled", downloading.get())
+        call.resolve(result)
+    }
+
+    private fun sanitizeModelName(raw: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\')
+        val safe = base.replace(Regex("[^A-Za-z0-9._-]"), "_").ifEmpty { "model.gguf" }
+        return if (safe.endsWith(".gguf")) safe else "$safe.gguf"
+    }
+
+    private class DownloadCancelled : Exception("Download cancelled")
 
     /* ------------------------------------------------------------------ */
     /* Loading / unloading                                                */

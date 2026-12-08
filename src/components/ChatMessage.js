@@ -41,6 +41,17 @@ export function ChatMessage(app, message) {
   ]);
 
   if (message.model) meta.append(el("span", { text: message.model }));
+  if (message.stats?.tokens) {
+    const tps =
+      message.stats.tokensPerSecond ||
+      (message.stats.ms ? message.stats.tokens / (message.stats.ms / 1000) : 0);
+    meta.append(
+      el("span", {
+        class: "msg-stats",
+        text: `${message.stats.tokens} tok${tps ? ` · ${tps.toFixed(1)} tok/s` : ""}`,
+      })
+    );
+  }
 
   const actions = el("div", { class: "msg-actions" });
   if (message.content) {

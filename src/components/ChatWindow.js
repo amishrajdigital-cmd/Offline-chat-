@@ -41,11 +41,25 @@ export function ChatWindow(app) {
 
 function Welcome(app) {
   const state = app.state;
-  const configured = state.provider.provider !== "none" && state.provider.baseUrl && state.provider.model;
+  const provider = state.provider.provider;
+  const isLocal = provider === "local";
+  const localReady = isLocal && state.providerStatus === "ready";
+  const configured = isLocal
+    ? Boolean(state.provider.modelId)
+    : provider === "remote" && Boolean(state.provider.baseUrl && state.provider.model);
 
-  const note = configured
-    ? "AI inference requires a reachable endpoint. If it is unavailable, responses will fail with a clear error."
-    : "No AI model configured. Connect a local model or configure an online endpoint in Settings.";
+  let note;
+  if (localReady) {
+    note = `Ready with ${state.localEngine?.modelId || "a local model"}. Everything runs on this device, offline.`;
+  } else if (isLocal) {
+    note =
+      "No local model is loaded yet. Open Models to import or download a GGUF model, then load it to chat offline.";
+  } else if (configured) {
+    note = "Online mode. Responses come from your configured endpoint.";
+  } else {
+    note =
+      "No AI model configured. Load a local model for offline chat, or configure an online endpoint in Settings.";
+  }
 
   return el("div", { class: "welcome" }, [
     el("div", { class: "welcome-logo", text: "R" }),
@@ -62,8 +76,8 @@ function Welcome(app) {
       el("button", {
         class: "btn",
         type: "button",
-        text: configured ? "Change model" : "Configure model",
-        onClick: () => app.setView("settings"),
+        text: isLocal ? "Manage local models" : configured ? "Change model" : "Configure model",
+        onClick: () => app.setView(isLocal ? "models" : "settings"),
       }),
     ]),
   ]);

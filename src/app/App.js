@@ -15,6 +15,8 @@ import {
   listNativeModels,
   pickNativeModel,
   deleteNativeModel as deleteNativeModelApi,
+  downloadNativeModel as downloadNativeModelApi,
+  cancelNativeDownload as cancelNativeDownloadApi,
 } from "../services/nativeBridge.js";
 import { CancelledError } from "../ai/errors.js";
 import { initDatabase } from "../storage/database.js";
@@ -233,6 +235,15 @@ export class App {
     this.statusHost = el("div", { class: "status-host" });
     this.statusHost.append(StatusIndicator(state));
 
+    const loadedModel = state.localEngine?.modelId;
+    const modelChip =
+      loadedModel && state.provider.provider === "local"
+        ? el("span", { class: "model-chip", attrs: { title: "Loaded local model" } }, [
+            iconEl("cpu", 13),
+            el("span", { text: loadedModel }),
+          ])
+        : null;
+
     const topbar = el("div", { class: "topbar" }, [
       el(
         "button",
@@ -245,6 +256,7 @@ export class App {
         [iconEl("menu", 20)]
       ),
       el("div", { class: "chat-heading", text: heading }),
+      modelChip,
       this.statusHost,
     ]);
 
@@ -486,7 +498,7 @@ export class App {
     };
 
     try {
-      const { content } = await this.ai.generate(history, {
+      const { content, stats } = await this.ai.generate(history, {
         signal: this.abortController.signal,
         onStatus,
         onToken: (token) => this.appendToken(assistant.id, token),
@@ -494,7 +506,7 @@ export class App {
       const finalContent = content || this.streamedContent;
       await updateMessage(assistant.id, { content: finalContent, status: "complete" });
       await touchConversation(conversationId);
-      this.updateLocalMessage(assistant.id, { content: finalContent, status: "complete" });
+      this.updateLocalMessage(assistant.id, { content: finalContent, status: "complete", stats });
       setState({ providerStatus: "ready", modelLoading: false });
     } catch (err) {
       if (err instanceof CancelledError || err?.code === "CANCELLED") {
@@ -606,7 +618,7 @@ export class App {
     };
 
     try {
-      const { content } = await this.ai.generate(history, {
+      const { content, stats } = await this.ai.generate(history, {
         signal: this.abortController.signal,
         onStatus,
         onToken: (token) => this.appendToken(message.id, token),
@@ -614,7 +626,7 @@ export class App {
       const finalContent = content || this.streamedContent;
       await updateMessage(message.id, { content: finalContent, status: "complete" });
       await touchConversation(conversationId);
-      this.updateLocalMessage(message.id, { content: finalContent, status: "complete" });
+      this.updateLocalMessage(message.id, { content: finalContent, status: "complete", stats });
       setState({ providerStatus: "ready", modelLoading: false });
     } catch (err) {
       if (err instanceof CancelledError || err?.code === "CANCELLED") {
@@ -817,6 +829,47 @@ export class App {
       this.toast("Model deleted.", "success");
     } catch (err) {
       this.toast(`Delete failed: ${err?.message || err}`, "error");
+    }
+  }
+
+  async downloadNativeModel(url, filename) {
+    const trimmed = String(url || "").trim();
+    if (!/^https?:\/\//i.test(trimmed)) {
+      this.toast("Enter a valid http(s) GGUF URL.", "error");
+      return;
+    }
+    setState({ nativeDownload: { status: "downloading", received: 0, total: 0, percent: 0 } });
+    this.renderCurrent();
+    try {
+      const model = await downloadNativeModelApi({
+        url: trimmed,
+        filename,
+        onProgress: (event) => {
+          setState({ nativeDownload: event });
+          if (this.state.view === "models") this.renderCurrent();
+        },
+      });
+      await this.loadNativeModels();
+      setState({ nativeDownload: null });
+      this.renderCurrent();
+      if (model?.id) this.toast(`Downloaded ${model.id}. Load it to chat.`, "success");
+    } catch (err) {
+      setState({ nativeDownload: null });
+      this.renderCurrent();
+      if (err?.code !== "CANCELLED") {
+        this.toast(`Download failed: ${err?.message || err}`, "error");
+      } else {
+        this.toast("Download cancelled.");
+      }
+    }
+  }
+
+  async cancelNativeDownload() {
+    try {
+      await cancelNativeDownloadApi();
+      this.toast("Cancelling download…");
+    } catch (err) {
+      this.toast(`Could not cancel: ${err?.message || err}`, "error");
     }
   }
 

@@ -210,6 +210,41 @@ export function getNativeModelInfo() {
   return call("getModelInfo");
 }
 
+/**
+ * Download a GGUF model over the network straight into app-private storage.
+ *
+ * This is the only online step for local inference; loading and generation stay
+ * offline afterwards. `onProgress` receives `{status, received, total, percent}`.
+ * Resolves with the imported model descriptor; rejects on failure or cancel.
+ */
+export async function downloadNativeModel({ url, filename, onProgress } = {}) {
+  const plugin = ensurePlugin();
+  let handle = null;
+  if (typeof plugin.addListener === "function" && onProgress) {
+    try {
+      handle = await plugin.addListener("downloadProgress", (event) => {
+        if (event) onProgress(event);
+      });
+    } catch {
+      /* progress is optional; the download still resolves */
+    }
+  }
+  try {
+    return await plugin.downloadModel({ url, filename });
+  } finally {
+    try {
+      await handle?.remove?.();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/** Ask the native engine to abort the active model download. */
+export function cancelNativeDownload() {
+  return call("cancelDownload");
+}
+
 function uid() {
   try {
     if (globalThis.crypto?.randomUUID) return `gen_${globalThis.crypto.randomUUID()}`;
