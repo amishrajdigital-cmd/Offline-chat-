@@ -43,6 +43,7 @@ src/
   app/                    App shell, state store, hash router
   components/             Sidebar, chat, input, settings, model selector/manager, status
   ai/                     AIManager, ProviderRegistry, Base/Remote/Local providers
+  ai/inference/           InferenceEngine boundary: HTTP server + native plugin
   storage/                IndexedDB database + conversations/messages/settings
   offline/                Network status, service worker registration, cache manager
   services/               API clients (api.js, localApi.js), export/import
@@ -51,6 +52,8 @@ public/                   manifest, service worker, offline page, icons
 scripts/build.js          Copies the app into dist/ for production
 models/                   GGUF model files (gitignored)
 tests/                    Node test-runner unit tests
+capacitor.config.json     Capacitor app id / name / webDir / scheme
+android/                  Native Android project (package com.amishraj.rajai)
 ```
 
 ### Local inference request flow
@@ -72,7 +75,7 @@ does not need this.
 
 ## Requirements
 
-- Node.js 18+ (Node 22 recommended).
+- Node.js 18+ (Node 22 required for the Capacitor 8 CLI).
 - For local inference: a platform supported by `node-llama-cpp` (prebuilt
   binaries are downloaded on install). CPU works; Vulkan/CUDA/Metal are used
   automatically when available.
@@ -137,6 +140,86 @@ npm start
 The server binds to `0.0.0.0` and listens on `process.env.PORT || 4000`.
 Open `http://<host>:4000/`.
 
+## Android app (Capacitor)
+
+RAJ AI ships as a Capacitor 8 hybrid app: the existing vanilla-JS frontend is
+copied into `android/app/src/main/assets/public` and runs in a WebView, while a
+Kotlin plugin provides the bridge for on-device inference.
+
+```bash
+npm install            # installs @capacitor/core, @capacitor/android, @capacitor/app, @capacitor/cli
+npm run build          # build dist/
+npx cap sync android   # or: npm run cap:sync
+npm run cap:open       # open android/ in Android Studio
+npm run android:debug  # cd android && ./gradlew assembleDebug
+```
+
+Building an APK requires a JDK 21 and the Android SDK (compileSdk 36). Those are
+not installed in this sandbox, so no APK is produced here — the project is
+generated and synced but not compiled.
+
+| Setting        | Value                    |
+| -------------- | ------------------------ |
+| App name       | RAJ AI                   |
+| Application ID | `com.amishraj.rajai`     |
+| minSdk         | 24                       |
+| target/compile | 36                       |
+| WebView scheme | `https`                  |
+
+Permissions: only `INTERNET` (optional online AI) and `ACCESS_NETWORK_STATE`.
+Cleartext HTTP is disabled; the Android WebView origin is `https://localhost`.
+
+### Android project layout
+
+```
+android/app/src/main/
+  AndroidManifest.xml
+  java/com/amishraj/rajai/
+    MainActivity.java          registers RajAINativePlugin
+    RajAINativePlugin.kt       Kotlin Capacitor plugin (native bridge)
+  res/                         app name, icons, splash, theme
+  assets/public/               web build copied by `cap sync`
+```
+
+### Native bridge status (important)
+
+`RajAINativePlugin.kt` implements the interface but **llama.cpp is not integrated
+yet**:
+
+| Method                | Status                                        |
+| --------------------- | --------------------------------------------- |
+| `getDeviceInfo`       | implemented (real Android `Build` data)       |
+| `getAvailableMemory`  | implemented (real `ActivityManager` data)     |
+| `getModelStatus`      | implemented (reports no model)                |
+| `getInferenceStatus`  | implemented (reports runtime unavailable)     |
+| `loadModel`           | interface only — rejects `NOT_IMPLEMENTED`     |
+| `unloadModel`         | interface only — rejects `NOT_IMPLEMENTED`     |
+| `generateResponse`    | interface only — rejects `NOT_IMPLEMENTED`     |
+| `cancelGeneration`    | implemented safely (reports `cancelled: false`)|
+
+The JavaScript side (`src/services/nativeBridge.js`) never simulates tokens: if
+the plugin rejects or is missing, inference fails with a clear error. Remote AI
+stays a separate provider and is never used as a silent fallback.
+
+### Hybrid inference architecture
+
+```
+LocalProvider
+   └─ InferenceEngine (src/ai/inference/)
+        ├─ HttpInferenceEngine   → /api/local/* (Node + llama.cpp, web/server)
+        └─ NativeInferenceEngine → RajAINative plugin (Android, Phase 2)
+RemoteProvider → /api/chat → server-side AI_API_KEY (never exposed)
+```
+
+The engine is selected by `runtime: "auto" | "http" | "native"` in Settings
+(auto = native when the plugin exists, otherwise HTTP).
+
+### Online mode on Android
+
+The Android WebView has no bundled Node server. For optional remote AI (or HTTP
+local inference), set the **RAJ AI backend URL** in Android Settings → Server;
+API keys remain on that backend (`AI_API_KEY`), never in the app.
+
 ## Tests
 
 ```bash
@@ -174,13 +257,18 @@ context 1024–2048, 1–2 threads, memory-mapped weights, and a single sequence
 
 - On-device inference in this sandbox runs on the Node server via llama.cpp; the
   web client does not itself run a model in the browser.
-- No Android APK is built here; the JNI/Capacitor path above is the integration
-  route, not yet implemented.
+- The Android project is generated and synced, but **no APK has been built** in
+  this environment (no JDK/Android SDK), and llama.cpp is **not** integrated into
+  the Kotlin plugin yet. Native inference does not work until Phase 2.
+- Android model download/import UI is not wired to native storage yet.
 - Service Worker requires a secure context (HTTPS or localhost); it works on the
   preview host and on localhost.
 - Export/import is JSON only. No cloud sync, voice, or multimodal features yet.
 
-## Roadmap (not yet implemented)
+## Roadmap (Phase 2+)
 
-Android APK packaging with bundled on-device inference, voice I/O, tool calling,
-custom system prompts, encrypted local storage, and conversation synchronization.
+1. Build llama.cpp for Android (`arm64-v8a`, `armeabi-v7a`) with the NDK and add
+   JNI `loadModel` / `generateResponse` / `cancelGeneration`.
+2. Stream tokens from the plugin to `NativeInferenceEngine`.
+3. Native GGUF download/import into app-private storage.
+4. Sign and release the APK, then add voice I/O, tool calling, and sync.

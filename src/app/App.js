@@ -141,7 +141,7 @@ export class App {
     } catch (err) {
       setState({ nativeRuntime: { native: true, pluginAvailable: false, error: err?.message } });
     }
-    this.renderMain(false);
+    this.renderCurrent();
   }
 
   /* ---------------------------------------------------------------------- */
@@ -158,10 +158,10 @@ export class App {
 
     if (view === "models" || view === "settings") {
       this.refreshLocalModels().then(() => {
-        if (this.state.view === view) this.renderMain(false);
+        if (this.state.view === view) this.renderCurrent();
       });
       this.refreshLocalStatus().then(() => {
-        if (this.state.view === view) this.renderMain(false);
+        if (this.state.view === view) this.renderCurrent();
       });
     }
   }
@@ -202,6 +202,10 @@ export class App {
 
   renderSidebarOnly() {
     this.renderSidebar();
+  }
+
+  renderCurrent() {
+    this.renderMain(this.state.view === "chat");
   }
 
   renderMain(withComposer = true) {
@@ -345,7 +349,7 @@ export class App {
     await renameConversationRecord(conversation.id, trimmed);
     await this.reloadConversations();
     this.renderSidebarOnly();
-    this.renderMain(false);
+    this.renderCurrent();
   }
 
   async deleteConversation(conversation) {
@@ -701,7 +705,7 @@ export class App {
       /* server config is best-effort */
     }
     this.toast("Performance settings saved.", "success");
-    this.renderMain(false);
+    this.renderCurrent();
   }
 
   async checkConnection() {
@@ -752,14 +756,14 @@ export class App {
       setState({ localEngine: null });
       logger.warn("Local status unavailable:", err?.message || err);
     }
-    if (rerender) this.renderMain(false);
+    if (rerender) this.renderCurrent();
   }
 
   async loadLocalCatalog() {
     try {
       const { catalog } = await getLocalCatalog();
       setState({ localCatalog: catalog });
-      this.renderMain(false);
+      this.renderCurrent();
     } catch {
       /* catalog is optional */
     }
@@ -830,7 +834,7 @@ export class App {
     await this.refreshProviderStatus();
     if (!quiet) {
       this.toast(`Using ${id} for local inference.`, "success");
-      this.renderMain(false);
+      this.renderCurrent();
     }
   }
 
@@ -855,7 +859,7 @@ export class App {
     try {
       const download = await startModelDownload({ id });
       setState({ download });
-      this.renderMain(false);
+      this.renderCurrent();
       this.startDownloadPolling();
     } catch (err) {
       this.toast(`Download failed: ${err.message}`, "error");
@@ -877,7 +881,7 @@ export class App {
       try {
         const { download } = await getDownloadProgress();
         setState({ download });
-        if (this.state.view === "models") this.renderMain(false);
+        if (this.state.view === "models") this.renderCurrent();
 
         if (!download) {
           this.stopDownloadPolling();
@@ -888,7 +892,7 @@ export class App {
           await this.refreshLocalModels();
           await clearDownloadState().catch(() => {});
           setState({ download: null });
-          this.renderMain(false);
+          this.renderCurrent();
           this.toast("Model downloaded and validated.", "success");
         } else if (download.status === "error") {
           this.stopDownloadPolling();
@@ -916,7 +920,7 @@ export class App {
     try {
       await importLocalModelApi(file);
       await this.refreshLocalModels();
-      this.renderMain(false);
+      this.renderCurrent();
       this.toast("Model imported.", "success");
     } catch (err) {
       this.toast(`Import failed: ${err.message}`, "error");
