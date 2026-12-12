@@ -355,6 +355,61 @@ function nativeModelManager(app) {
   );
   wrap.append(installed);
 
+  /* Download by URL — the only online step; generation stays offline */
+  const downloadSection = el("div", { class: "section" }, [el("h3", { text: "Download from URL" })]);
+  const download = state.nativeDownload;
+  if (download && download.status === "downloading") {
+    const percent = download.percent ?? 0;
+    downloadSection.append(
+      el("div", { class: "progress" }, [
+        el("div", { class: "progress-bar", attrs: { style: `width:${percent}%` } }),
+      ]),
+      el("div", {
+        class: "model-meta",
+        text: `${percent}% · ${formatBytes(download.received || 0)}${
+          download.total ? ` / ${formatBytes(download.total)}` : ""
+        }`,
+      }),
+      el("div", { class: "btn-row" }, [
+        el("button", {
+          class: "btn",
+          type: "button",
+          text: "Cancel download",
+          onClick: () => app.cancelNativeDownload(),
+        }),
+      ])
+    );
+  } else {
+    const urlInput = el("input", {
+      type: "url",
+      placeholder: "https://huggingface.co/…/model.Q4_K_M.gguf",
+      attrs: { "aria-label": "GGUF download URL", spellcheck: "false" },
+    });
+    downloadSection.append(
+      el("div", { class: "field" }, [
+        el("label", { text: "GGUF file URL" }),
+        urlInput,
+        el("span", {
+          class: "hint",
+          text: "Direct link to a .gguf file (e.g. Hugging Face). Downloading requires internet; after that, inference is fully offline.",
+        }),
+      ]),
+      el("div", { class: "btn-row" }, [
+        el(
+          "button",
+          {
+            class: "btn primary",
+            type: "button",
+            text: "Download",
+            onClick: () => app.downloadNativeModel(urlInput.value),
+          },
+          [iconEl("download", 15)]
+        ),
+      ])
+    );
+  }
+  wrap.append(downloadSection);
+
   return wrap;
 }
 

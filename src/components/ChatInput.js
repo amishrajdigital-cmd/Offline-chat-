@@ -68,11 +68,16 @@ export function ChatInput(app) {
 
   composer.append(textarea, state.generating ? stopBtn : sendBtn);
 
+  const localReady = state.provider?.provider === "local" && state.providerStatus === "ready";
   const hint = el("div", {
     class: "composer-hint",
-    text: state.online
-      ? "Enter to send · Shift + Enter for a new line"
-      : "You're offline — messages are saved locally.",
+    text: localReady
+      ? state.online
+        ? "On-device model · works offline · Enter to send"
+        : "Offline — running entirely on this device."
+      : state.online
+        ? "Enter to send · Shift + Enter for a new line"
+        : "You're offline — messages are saved locally.",
   });
 
   wrap.append(composer, hint);

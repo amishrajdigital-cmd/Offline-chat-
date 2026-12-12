@@ -135,7 +135,7 @@ export function Settings(app) {
       field(
         "Local inference engine",
         runtimeSelect,
-        "Native uses the Android RajAINative plugin; HTTP uses the RAJ AI server. Native generation is not implemented yet."
+        "Native runs llama.cpp inside the Android app (offline). HTTP uses the RAJ AI Node server. Auto picks native on Android."
       ),
       field(
         "Base URL",

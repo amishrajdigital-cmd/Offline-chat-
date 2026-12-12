@@ -155,12 +155,48 @@ test("api base defaults to relative and can be overridden", () => {
 });
 
 test("native model management rejects on web instead of faking a model", async () => {
-  const { listNativeModels, pickNativeModel, deleteNativeModel } = await import(
-    "../src/services/nativeBridge.js"
-  );
+  const { listNativeModels, pickNativeModel, deleteNativeModel, downloadNativeModel, cancelNativeDownload } =
+    await import("../src/services/nativeBridge.js");
   await assert.rejects(() => listNativeModels(), NativeBridgeError);
   await assert.rejects(() => pickNativeModel(), NativeBridgeError);
   await assert.rejects(() => deleteNativeModel("m"), NativeBridgeError);
+  await assert.rejects(() => downloadNativeModel({ url: "https://x/y.gguf" }), NativeBridgeError);
+  await assert.rejects(() => cancelNativeDownload(), NativeBridgeError);
+});
+
+test("downloadNativeModel streams progress from the plugin and resolves the model", async () => {
+  const { downloadNativeModel } = await import("../src/services/nativeBridge.js");
+  const original = globalThis.Capacitor;
+  const listeners = {};
+  const plugin = {
+    addListener: async (event, cb) => {
+      listeners[event] = cb;
+      return { remove: async () => delete listeners[event] };
+    },
+    downloadModel: async ({ url }) => {
+      listeners.downloadProgress?.({ status: "downloading", received: 10, total: 20, percent: 50 });
+      listeners.downloadProgress?.({ status: "complete", received: 20, total: 20, percent: 100 });
+      return { id: "tiny", valid: true, compatible: true, fileSizeBytes: 20, url };
+    },
+  };
+  globalThis.Capacitor = {
+    isNativePlatform: () => true,
+    getPlatform: () => "android",
+    Plugins: { RajAINative: plugin },
+  };
+  try {
+    const events = [];
+    const model = await downloadNativeModel({
+      url: "https://example.com/tiny.gguf",
+      onProgress: (e) => events.push(e.percent),
+    });
+    assert.equal(model.id, "tiny");
+    assert.deepEqual(events, [50, 100]);
+    assert.equal(listeners.downloadProgress, undefined);
+  } finally {
+    if (original === undefined) delete globalThis.Capacitor;
+    else globalThis.Capacitor = original;
+  }
 });
 
 test("NativeInferenceEngine loads a model through the plugin and reports status", async () => {

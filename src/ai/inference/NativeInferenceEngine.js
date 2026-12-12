@@ -11,9 +11,9 @@ import {
 
 /**
  * NativeInferenceEngine delegates to the RajAINative Capacitor plugin, where
- * llama.cpp will eventually run on-device (JNI/NDK). Until that integration
- * lands, the plugin reports `runtime: "unavailable"` and rejects generation —
- * this engine never fabricates output and never falls back to the internet.
+ * llama.cpp runs on-device via JNI/NDK. It never fabricates output and never
+ * falls back to the internet: if the plugin is missing or the native runtime is
+ * unavailable, calls reject with a clear error.
  */
 export class NativeInferenceEngine extends InferenceEngine {
   constructor() {

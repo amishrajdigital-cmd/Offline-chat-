@@ -172,9 +172,9 @@ export function getModelStatus() {
 }
 
 /**
- * Ask the native engine to load a GGUF model.
- * NOTE: llama.cpp is not wired into the Android plugin yet; the current
- * implementation rejects with NOT_IMPLEMENTED. Do not fake success.
+ * Ask the native engine to load a GGUF model (real llama.cpp load on-device).
+ * Rejects with a clear error if the runtime is unavailable or the file is
+ * invalid/too large for available RAM. Never fakes success.
  */
 export function loadModel(options = {}) {
   return call("loadModel", options);

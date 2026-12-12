@@ -21,8 +21,9 @@ app. No simulated answers, and no silent fallback to a remote API.
   models: download from a curated catalog, import a local `.gguf`, load/unload,
   stream tokens, and cancel generation.
 - **Real on-device inference in the Android app** via a bundled llama.cpp
-  (`librajai_llama.so`, arm64-v8a) and a Kotlin JNI bridge — import a GGUF into
-  app-private storage, load it, and stream tokens without any server.
+  (`librajai_llama.so`, arm64-v8a) and a Kotlin JNI bridge — import a GGUF from
+  storage or download one by URL into app-private storage, load it, and stream
+  tokens without any server.
 - Model manager UI with runtime/backend info, compatibility and RAM checks,
   download progress, and per-model context/thread tuning.
 - Modular AI provider architecture (`remote` for an external [OI]-compatible
@@ -171,6 +172,28 @@ npm run android:debug   # → android/app/build/outputs/apk/debug/app-debug.apk
 The APK is ~11 MB and contains only `lib/arm64-v8a/librajai_llama.so` (stripped
 to ~6.8 MB); llama.cpp is statically linked, so no extra `.so` files ship.
 
+### Install on a phone
+
+The debug APK is signed with the debug key, so it installs directly via `adb`
+(no Play Store / release signing needed for testing):
+
+```bash
+# Enable Developer options → USB debugging on the phone, then:
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+Or copy `app-debug.apk` to the device and open it (allow "install unknown apps"
+for your file manager). Requires an **arm64-v8a** Android 7.0+ (minSdk 24)
+device. First run:
+
+1. Open **Models** and either **Import GGUF model** (pick a `.gguf` from storage)
+   or **Download from URL** (paste a direct `.gguf` link).
+2. Tap **Load & use** on the model, then chat. Turn on airplane mode to confirm it
+   runs fully offline.
+
+See [`docs/DEVICE_TESTING.md`](docs/DEVICE_TESTING.md) for the full on-device
+verification procedure and results.
+
 | Setting        | Value                    |
 | -------------- | ------------------------ |
 | App name       | RAJ AI                   |
@@ -237,6 +260,8 @@ Exported JNI methods (`llvm-nm` verified):
 | `getModelInfo`        | implemented (GGUF header parse)                              |
 | `listModels`          | implemented (scans `filesDir/models`)                        |
 | `pickModel`           | implemented (`ACTION_OPEN_DOCUMENT`, GGUF validation, copy)  |
+| `downloadModel`       | implemented (HTTPS download → app storage, progress events)  |
+| `cancelDownload`      | implemented (aborts the active download)                     |
 | `deleteModel`         | implemented (path-traversal guarded)                         |
 | `loadModel`           | implemented (real llama.cpp load, memory guard)              |
 | `unloadModel`         | implemented (refused while generating)                       |
@@ -305,9 +330,12 @@ Flow: `LocalProvider` → `NativeInferenceEngine` → `RajAINativePlugin.kt` →
 `NativeInference.kt` → `librajai_llama.so` (`nativeGenerate`). Tokens are streamed
 back as `generationToken` events; Stop calls `nativeCancel`.
 
-Model files: import a `.gguf` via **Settings → Local model → Import** (uses the
-system document picker). Files are validated (GGUF magic + architecture) and
-copied to app-private storage (`filesDir/models`); no model ships inside the APK.
+Model files: import a `.gguf` via **Models → Import GGUF model** (system document
+picker) **or download one by URL** via **Models → Download from URL**. Both paths
+validate the GGUF magic + architecture and copy the file into app-private
+storage (`filesDir/models`); no model ships inside the APK. Downloading is the
+only online step — once the file is on the device, loading and generation are
+fully offline.
 
 Low-memory guidance for phones: Q4_K_M quantisation, 0.5B–1.5B parameter models,
 context 1024–2048, 1–2 threads, memory-mapped weights, and a single sequence. The
@@ -316,33 +344,34 @@ plugin refuses to load a model estimated to exceed ~85% of available RAM.
 ### Verification status
 
 - **Native compilation:** verified — `assembleDebug` produced `app-debug.apk`
-  (arm64-v8a, ~11 MB) with the JNI symbols present.
+  (arm64-v8a, ~11 MB) with the JNI symbols and the `downloadModel`/
+  `cancelDownload` plugin methods present.
 - **Real inference:** verified on the host — the same llama.cpp v1.1.1 and the
   same prompt/sampling path used by the JNI code generated real tokens from
   `SmolLM2-135M-Instruct-Q4_K_M.gguf` (11 tokens, exit 0).
-- **On-device generation:** not executed in this sandbox — there is no KVM and no
-  ARM device, and an arm64 `.so` cannot run on the x86_64 host. Run
-  `connectedDebugAndroidTest` (or install the APK) on a real arm64 phone to
-  confirm end-to-end generation on hardware.
+- **On-device generation:** not executed in this sandbox — there is no KVM, no
+  emulator, and no ARM device, and an arm64 `.so` cannot run on the x86_64 host.
+  See [`docs/DEVICE_TESTING.md`](docs/DEVICE_TESTING.md) for the exact procedure
+  and the report of what was (and was not) verified on hardware.
 
 ## Limitations
 
 - The web build still runs inference on the Node server; the browser does not run
   a model in-tab. Native inference is Android-only.
 - On-device token generation was not executed in this sandbox (no KVM/ARM
-  device); compilation, APK packaging, and real GGUF inference on the host were
-  verified, but hardware confirmation is pending.
+  device); compilation, APK packaging, native download wiring, and real GGUF
+  inference on the host were verified, but hardware confirmation is pending. Run
+  the procedure in `docs/DEVICE_TESTING.md` on a real arm64 phone.
 - Only `arm64-v8a` is built; add `armeabi-v7a`/`x86_64` filters if needed (each
   adds a statically linked llama.cpp, growing the APK).
-- Model **download** from the curated catalog is a web/server feature; on Android
-  models are **imported** from device storage (catalog download is not wired to
-  native storage).
+- On Android, model **download** takes a direct URL (e.g. a Hugging Face `.gguf`
+  link); the curated catalog with sizes/RAM hints is a web/server feature.
 - Service Worker requires a secure context (HTTPS or localhost); it works on the
   preview host and on localhost.
 - Export/import is JSON only. No cloud sync, voice, or multimodal features yet.
 
-## Roadmap (Phase 3+)
+## Roadmap (Phase 4+)
 
 1. Confirm on-device generation on real arm64 hardware; add `armeabi-v7a`/`x86_64`.
-2. Wire the curated catalog download into native app-private storage.
+2. Bring the curated catalog (with size/RAM hints) into the native download UI.
 3. Sign and release the APK; add voice I/O, tool calling, and sync.
