@@ -23,6 +23,22 @@ hardware verification.
 | Emulator / KVM | **absent** (`/dev/kvm` missing, no emulator package) |
 | Physical device | **none attached** (`adb devices` → empty) |
 
+## Audited APK artifact (final build)
+
+| Field | Value |
+| ----- | ----- |
+| Path | `android/app/build/outputs/apk/debug/app-debug.apk` |
+| Size | 10,963,700 bytes (~10.5 MiB) |
+| **SHA-256** | `d8899f78d209660bdd35ac979b00b9da296080b272a559df41d92e5476ddcafd` |
+| Package | `com.amishraj.rajai` (versionCode 2, versionName 2.0) |
+| minSdk / targetSdk | 24 / 36 |
+| Native ABI | `arm64-v8a` only |
+| Bundled lib | `lib/arm64-v8a/librajai_llama.so` (6,716,024 B, SHA-256 `dddb94160b50d99a6adc5d235a289367be9dfacc6e61221e2076d4692168a1e4`) |
+| Signature | APK Signature Scheme **v2**, `apksigner verify` → OK |
+| Permissions | `INTERNET`, `ACCESS_NETWORK_STATE` (+ generated `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`) |
+| ELF | ELF64 AArch64, PIE, stripped; needs only `libandroid/liblog/libm/libdl/libc` |
+| 16 KB page align | Yes (LOAD align `0x4000`) — Android 15+/Play compatible |
+
 Because there is no KVM and no device, and the shipped `.so` is `arm64-v8a` only
 (it cannot execute on an x86_64 host), the on-device path could not be run here.
 
@@ -35,7 +51,12 @@ Because there is no KVM and no device, and the shipped `.so` is `arm64-v8a` only
 | APK ships only arm64 lib | **PASS** | `unzip -l` shows `lib/arm64-v8a/librajai_llama.so` only (6,716,024 B) |
 | JNI symbols exported | **PASS** | `llvm-nm -D` shows `nativeInit/LoadModel/Generate/Cancel/Status/…` |
 | Plugin methods compiled | **PASS** | `strings classes*.dex` shows `downloadModel`, `cancelDownload`, `pickModel`, `nativeGenerate` |
-| Permissions minimal | **PASS** | `aapt dump permissions` → `INTERNET`, `ACCESS_NETWORK_STATE` only |
+| Permissions minimal | **PASS** | `aapt2 dump permissions` → `INTERNET`, `ACCESS_NETWORK_STATE` only |
+| APK signature valid | **PASS** | `apksigner verify` → v2 scheme OK |
+| Native lib is AArch64 PIE | **PASS** | `readelf -h` → ELF64 AArch64; `readelf -d` → system libs only |
+| 16 KB page aligned | **PASS** | LOAD segments align `0x4000` |
+| Web assets bundled | **PASS** | 49 `assets/public/*` files incl. `index.html`, `src/main.js`, `sw.js` |
+| No GGUF shipped in APK | **PASS** | `unzip -Z1 \| grep .gguf` → 0 |
 | Real GGUF inference (host, same llama.cpp v1.1.1 + same prompt/sampling path) | **PASS** | host build generated 11 real tokens from `SmolLM2-135M-Instruct-Q4_K_M.gguf`, exit 0 |
 | Web/JS unit tests | **PASS** | `npm test` → 46/46 |
 | Web production build | **PASS** | `npm run build` |
@@ -112,4 +133,7 @@ Then in the app:
 
 - Only `arm64-v8a` is packaged; x86_64 emulators cannot run this APK.
 - Debug-signed APK only; not a Play Store release build.
-- Model download is direct-URL (no in-app curated catalog on Android yet).
+- Model download is **HTTPS-only** (cleartext HTTP is disabled app-wide), direct
+  URL — no in-app curated catalog on Android yet.
+- Download, import and load share one background executor, so a long download
+  blocks a concurrent model load (they serialize).

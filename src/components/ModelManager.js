@@ -391,7 +391,7 @@ function nativeModelManager(app) {
         urlInput,
         el("span", {
           class: "hint",
-          text: "Direct link to a .gguf file (e.g. Hugging Face). Downloading requires internet; after that, inference is fully offline.",
+          text: "Direct HTTPS link to a .gguf file (e.g. Hugging Face). Downloading requires internet; after that, inference is fully offline.",
         }),
       ]),
       el("div", { class: "btn-row" }, [

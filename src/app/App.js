@@ -834,8 +834,8 @@ export class App {
 
   async downloadNativeModel(url, filename) {
     const trimmed = String(url || "").trim();
-    if (!/^https?:\/\//i.test(trimmed)) {
-      this.toast("Enter a valid http(s) GGUF URL.", "error");
+    if (!/^https:\/\//i.test(trimmed)) {
+      this.toast("Enter a valid https:// GGUF URL (plain http is blocked).", "error");
       return;
     }
     setState({ nativeDownload: { status: "downloading", received: 0, total: 0, percent: 0 } });

@@ -365,8 +365,11 @@ class RajAINativePlugin : Plugin() {
             call.reject("Invalid URL: ${err.message}", "BAD_REQUEST")
             return
         }
-        if (parsed.protocol != "https" && parsed.protocol != "http") {
-            call.reject("Only http(s) URLs are supported", "BAD_REQUEST")
+        // Cleartext HTTP is disabled app-wide (usesCleartextTraffic=false), so
+        // only HTTPS downloads can succeed. Reject http early with a clear error
+        // instead of letting it fail opaquely at the socket layer.
+        if (parsed.protocol != "https") {
+            call.reject("Only HTTPS URLs are supported for model downloads", "BAD_REQUEST")
             return
         }
         if (!downloading.compareAndSet(false, true)) {
