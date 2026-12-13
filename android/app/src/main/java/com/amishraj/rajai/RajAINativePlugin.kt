@@ -102,6 +102,7 @@ class RajAINativePlugin : Plugin() {
         json.put("headCount", info.headCount)
         json.put("headCountKv", info.headCountKv)
         json.put("embeddingLength", info.embeddingLength)
+        json.put("metadataComplete", info.metadataComplete)
         json.put("loaded", loadedModel?.canonicalPath == file.canonicalPath)
 
         val issues = JSArray()
@@ -215,7 +216,24 @@ class RajAINativePlugin : Plugin() {
     fun listModels(call: PluginCall) {
         val models = JSArray()
         val files = modelsDir().listFiles { f -> f.isFile && f.name.endsWith(".gguf") } ?: emptyArray()
-        files.sortedBy { it.name.lowercase() }.forEach { models.put(modelJson(it)) }
+        files.sortedBy { it.name.lowercase() }.forEach { file ->
+            // One malformed / unreadable file must never hide the whole list.
+            try {
+                models.put(modelJson(file))
+            } catch (err: Throwable) {
+                val fallback = JSObject()
+                fallback.put("id", modelIdFor(file))
+                fallback.put("filename", file.name)
+                fallback.put("fileSizeBytes", try { file.length() } catch (_: Throwable) { 0L })
+                fallback.put("valid", false)
+                fallback.put("compatible", false)
+                val issues = JSArray()
+                issues.put(err.message ?: "Could not read model metadata")
+                fallback.put("issues", issues)
+                fallback.put("warnings", JSArray())
+                models.put(fallback)
+            }
+        }
         val result = JSObject()
         result.put("models", models)
         result.put("modelsDir", modelsDir().absolutePath)
@@ -308,14 +326,11 @@ class RajAINativePlugin : Plugin() {
             }
         } ?: throw IllegalStateException("Could not open selected file")
 
+        // Validate by magic only; metadata is a best-effort UI hint, not a
+        // reason to reject a structurally valid GGUF the user selected.
         if (!GgufInfo.isGgufFile(temp)) {
             temp.delete()
             throw IllegalArgumentException("Selected file is not a valid GGUF model")
-        }
-        val info = GgufInfo.read(temp)
-        if (!info.valid) {
-            temp.delete()
-            throw IllegalArgumentException(info.error ?: "Invalid GGUF model")
         }
 
         var destination = File(modelsDir(), targetName)
@@ -433,12 +448,10 @@ class RajAINativePlugin : Plugin() {
                     }
                 }
 
+                // Validate by magic only. A metadata parse failure must never
+                // delete a correctly-downloaded GGUF (metadata is only a UI hint).
                 if (!GgufInfo.isGgufFile(temp)) {
                     throw IllegalArgumentException("Downloaded file is not a valid GGUF model")
-                }
-                val info = GgufInfo.read(temp)
-                if (!info.valid) {
-                    throw IllegalArgumentException(info.error ?: "Invalid GGUF model")
                 }
 
                 var destination = File(modelsDir(), targetName)

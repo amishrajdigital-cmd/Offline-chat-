@@ -31,6 +31,7 @@ object GgufInfo {
         val embeddingLength: Int = 0,
         val headCount: Int = 0,
         val headCountKv: Int = 0,
+        val metadataComplete: Boolean = true,
         val error: String? = null,
     ) {
         val supportedArchitectures = setOf(
@@ -67,11 +68,22 @@ object GgufInfo {
                     return Info(false, version, tensorCount, kvCount, error = "Corrupt metadata")
                 }
 
+                // Metadata is best-effort: it only drives UI hints (architecture,
+                // context, RAM estimate). The magic + version above are what make
+                // the file a valid GGUF. A parse failure must NEVER discard a good
+                // model, so we keep whatever we could read and still return valid.
                 val values = HashMap<String, Any?>()
+                var parsedAll = true
                 for (i in 0 until kvCount) {
-                    val key = readString(input, version)
-                    val type = readUInt32(input)
-                    values[key] = readValue(input, version, type)
+                    try {
+                        val key = readString(input, version)
+                        val type = readUInt32(input)
+                        values[key] = readValue(input, version, type)
+                    } catch (e: Throwable) {
+                        // Truncated / exotic metadata: stop reading but stay valid.
+                        parsedAll = false
+                        break
+                    }
                 }
 
                 val arch = (values["general.architecture"] as? String).orEmpty()
@@ -96,12 +108,15 @@ object GgufInfo {
                     embeddingLength = embd,
                     headCount = heads,
                     headCountKv = kvHeads,
+                    metadataComplete = parsedAll,
                 )
             }
         } catch (e: IOException) {
             return Info(false, error = "Failed to read GGUF header: ${e.message}")
-        } catch (e: Exception) {
-            return Info(false, error = "Invalid GGUF file: ${e.message}")
+        } catch (e: Throwable) {
+            // Includes OutOfMemoryError / StackOverflowError: never let a metadata
+            // problem crash model listing or discard a valid model.
+            return Info(false, error = "Could not read GGUF metadata: ${e.message ?: e.javaClass.simpleName}")
         }
     }
 
@@ -154,13 +169,55 @@ object GgufInfo {
             val elementType = readUInt32(input)
             val length = readCount(input, version)
             if (length < 0 || length > 10_000_000) throw IOException("Invalid array length")
-            for (i in 0 until length) readValue(input, version, elementType)
+            // Arrays (e.g. the tokenizer vocab, which can hold 150k+ strings) are
+            // never used by the UI, so skip their contents without allocating.
+            // Materialising them is what exhausted memory on low-RAM devices.
+            for (i in 0 until length) skipValue(input, version, elementType)
             null
         }
         10 -> input.readLong()
         11 -> input.readLong()
         12 -> input.readDouble()
         else -> throw IOException("Unknown GGUF value type $type")
+    }
+
+    /**
+     * Advances the stream past a value of [type] without materialising it.
+     * Used for array elements (and nested arrays) so large vocabularies do not
+     * allocate hundreds of thousands of strings.
+     */
+    private fun skipValue(input: DataInputStream, version: Int, type: Int) {
+        when (type) {
+            0, 1, 7 -> skipFully(input, 1)
+            2, 3 -> skipFully(input, 2)
+            4, 5, 6 -> skipFully(input, 4)
+            10, 11, 12 -> skipFully(input, 8)
+            8 -> {
+                val len = readCount(input, version)
+                if (len < 0 || len > 16_000_000) throw IOException("Invalid string length")
+                skipFully(input, len)
+            }
+            9 -> {
+                val et = readUInt32(input)
+                val n = readCount(input, version)
+                if (n < 0 || n > 10_000_000) throw IOException("Invalid array length")
+                for (i in 0 until n) skipValue(input, version, et)
+            }
+            else -> throw IOException("Unknown GGUF value type $type")
+        }
+    }
+
+    private fun skipFully(input: DataInputStream, count: Long) {
+        var remaining = count
+        while (remaining > 0) {
+            val skipped = input.skipBytes(minOf(remaining, 1L shl 20).toInt())
+            if (skipped <= 0) {
+                if (input.read() < 0) throw IOException("Unexpected end of file")
+                remaining -= 1
+            } else {
+                remaining -= skipped
+            }
+        }
     }
 
     private fun readString(input: DataInputStream, version: Int): String {
