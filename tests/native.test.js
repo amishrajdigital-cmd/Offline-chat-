@@ -12,6 +12,7 @@ import {
   getInferenceStatus,
   NativeBridgeError,
   NATIVE_PLUGIN_NAME,
+  onAppStateChange,
 } from "../src/services/nativeBridge.js";
 import {
   createInferenceEngine,
@@ -193,6 +194,120 @@ test("downloadNativeModel streams progress from the plugin and resolves the mode
     assert.equal(model.id, "tiny");
     assert.deepEqual(events, [50, 100]);
     assert.equal(listeners.downloadProgress, undefined);
+  } finally {
+    if (original === undefined) delete globalThis.Capacitor;
+    else globalThis.Capacitor = original;
+  }
+});
+
+/* ---------------------------------------------------------------------- */
+/* Regression: startup must not crash on the App lifecycle listener.       */
+/* The raw Android bridge returns a synchronous handle (no `.then`), while */
+/* the @capacitor/core proxy returns a Promise — both must work.           */
+/* ---------------------------------------------------------------------- */
+
+test("onAppStateChange is a safe no-op when no plugin is present", () => {
+  const original = globalThis.Capacitor;
+  delete globalThis.Capacitor;
+  try {
+    let off;
+    assert.doesNotThrow(() => {
+      off = onAppStateChange(() => {});
+    });
+    assert.equal(typeof off, "function");
+    assert.doesNotThrow(() => off());
+  } finally {
+    if (original !== undefined) globalThis.Capacitor = original;
+  }
+});
+
+test("onAppStateChange handles a synchronous PluginListenerHandle (raw bridge)", () => {
+  const original = globalThis.Capacitor;
+  let received = null;
+  let removed = 0;
+  const plugin = {
+    // NOTE: returns a handle object, NOT a Promise — this is the bug case.
+    addListener: (event, cb) => {
+      assert.equal(event, "appStateChange");
+      return {
+        remove: async () => {
+          removed += 1;
+        },
+      };
+    },
+  };
+  globalThis.Capacitor = {
+    isNativePlatform: () => true,
+    getPlatform: () => "android",
+    Plugins: { App: plugin },
+  };
+  try {
+    let off;
+    // Must not throw ".then is not a function".
+    assert.doesNotThrow(() => {
+      off = onAppStateChange((e) => {
+        received = e;
+      });
+    });
+    assert.equal(typeof off, "function");
+    off();
+    assert.equal(removed, 1);
+  } finally {
+    if (original === undefined) delete globalThis.Capacitor;
+    else globalThis.Capacitor = original;
+  }
+});
+
+test("onAppStateChange handles a Promise-returning addListener (core proxy)", async () => {
+  const original = globalThis.Capacitor;
+  let removed = 0;
+  const plugin = {
+    addListener: async () => ({
+      remove: async () => {
+        removed += 1;
+      },
+    }),
+  };
+  globalThis.Capacitor = {
+    isNativePlatform: () => true,
+    getPlatform: () => "android",
+    Plugins: { App: plugin },
+  };
+  try {
+    let off;
+    assert.doesNotThrow(() => {
+      off = onAppStateChange(() => {});
+    });
+    // Let the promise resolve and store the handle.
+    await Promise.resolve();
+    await Promise.resolve();
+    off();
+    assert.equal(removed, 1);
+  } finally {
+    if (original === undefined) delete globalThis.Capacitor;
+    else globalThis.Capacitor = original;
+  }
+});
+
+test("onAppStateChange swallows a throwing addListener without breaking startup", () => {
+  const original = globalThis.Capacitor;
+  const plugin = {
+    addListener: () => {
+      throw new Error("native boom");
+    },
+  };
+  globalThis.Capacitor = {
+    isNativePlatform: () => true,
+    getPlatform: () => "android",
+    Plugins: { App: plugin },
+  };
+  try {
+    let off;
+    assert.doesNotThrow(() => {
+      off = onAppStateChange(() => {});
+    });
+    assert.equal(typeof off, "function");
+    assert.doesNotThrow(() => off());
   } finally {
     if (original === undefined) delete globalThis.Capacitor;
     else globalThis.Capacitor = original;

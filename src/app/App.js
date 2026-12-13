@@ -113,13 +113,18 @@ export class App {
     if (isNativePlatform()) {
       this.refreshNativeRuntime();
       this.loadNativeModels();
-      this.nativeLifecycleOff = onAppStateChange((event) => {
-        if (event?.isActive) {
-          this.refreshNativeRuntime();
-          this.refreshLocalStatus();
-          this.loadNativeModels();
-        }
-      });
+      try {
+        this.nativeLifecycleOff = onAppStateChange((event) => {
+          if (event?.isActive) {
+            this.refreshNativeRuntime();
+            this.refreshLocalStatus();
+            this.loadNativeModels();
+          }
+        });
+      } catch (err) {
+        // Lifecycle listeners are an enhancement; never let them block startup.
+        logger.warn("App lifecycle listener unavailable:", err?.message || err);
+      }
     } else {
       this.loadLocalCatalog();
     }

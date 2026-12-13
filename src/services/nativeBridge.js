@@ -368,30 +368,60 @@ export async function getNativeRuntimeInfo() {
   return info;
 }
 
+/** Safely invoke `handle.remove()` whether it is sync, async, or absent. */
+function removeListenerHandle(handle) {
+  try {
+    Promise.resolve(handle?.remove?.()).catch(() => {});
+  } catch {
+    /* ignore */
+  }
+}
+
 /**
  * Subscribe to Capacitor App lifecycle changes (foreground/background).
- * Returns an unsubscribe function; a no-op on the web.
+ * Returns an unsubscribe function; a no-op on the web or when unavailable.
+ *
+ * Capacitor's listener API is not uniform across runtimes:
+ *  - through the `@capacitor/core` plugin proxy it returns `Promise<PluginListenerHandle>`;
+ *  - through the raw Android bridge (`window.Capacitor.Plugins.App`, which this
+ *    app uses because it ships raw ES modules without bundling @capacitor/core)
+ *    it returns a `PluginListenerHandle` object synchronously.
+ * Both are handled here so registration never throws, and never blocks startup.
  */
 export function onAppStateChange(callback) {
   const app = capacitor()?.Plugins?.App;
   if (!app || typeof app.addListener !== "function") return () => {};
+
   let handle = null;
   let removed = false;
-  app
-    .addListener("appStateChange", (event) => {
+
+  const store = (h) => {
+    handle = h || null;
+    if (removed) removeListenerHandle(h);
+  };
+
+  try {
+    const result = app.addListener("appStateChange", (event) => {
       try {
         callback?.(event);
       } catch {
         /* ignore listener errors */
       }
-    })
-    .then((h) => {
-      handle = h;
-      if (removed) Promise.resolve(h?.remove?.()).catch(() => {});
-    })
-    .catch(() => {});
+    });
+    // Promise-returning runtimes (core proxy): resolve asynchronously.
+    // Raw-bridge runtimes: `result` is already a handle — use it directly.
+    if (result && typeof result.then === "function") {
+      result.then(store).catch(() => {});
+    } else {
+      store(result);
+    }
+  } catch {
+    // A listener that cannot be registered must never break app startup.
+    return () => {};
+  }
+
   return () => {
     removed = true;
-    Promise.resolve(handle?.remove?.()).catch(() => {});
+    if (handle) removeListenerHandle(handle);
   };
 }
