@@ -10,3 +10,6 @@ dist
 models/*.gguf
 models/*.part
 models/.raj-local.json
+
+# Staged build artifacts for device download (not source)
+downloads/
