@@ -27,9 +27,9 @@ hardware verification.
 
 | Field | Value |
 | ----- | ----- |
-| Path | `android/app/build/outputs/apk/debug/app-debug.apk` |
-| Size | 10,963,700 bytes (~10.5 MiB) |
-| **SHA-256** | `d8899f78d209660bdd35ac979b00b9da296080b272a559df41d92e5476ddcafd` |
+| Path | `downloads/raj-ai-debug.apk` (copy of `android/app/build/outputs/apk/debug/app-debug.apk`) |
+| Size | 10,995,151 bytes (~10.5 MiB) |
+| **SHA-256** | `af8057ed0d4cf908cd09f0ecef3c146d410436c25bf783b047ef802e30ac1f06` |
 | Package | `com.amishraj.rajai` (versionCode 2, versionName 2.0) |
 | minSdk / targetSdk | 24 / 36 |
 | Native ABI | `arm64-v8a` only |
@@ -137,3 +137,155 @@ Then in the app:
   URL — no in-app curated catalog on Android yet.
 - Download, import and load share one background executor, so a long download
   blocks a concurrent model load (they serialize).
+
+---
+
+# Manual Verification Procedure — Vivo V2207 (vivo, arm64, ~5.8 GB RAM)
+
+Status of this run: **NOT EXECUTED / BLOCKED** — the build sandbox has no USB
+access to the phone (`adb devices` → empty) and no KVM/emulator. Every step
+below must be run on the physical Vivo V2207 and each row filled in from real
+evidence. Nothing is pre-marked as passing.
+
+## What changed in this build (why re-test)
+
+The previous build could make a fully-downloaded Qwen model *disappear* from
+Installed Models: parsing Qwen's huge tokenizer metadata (~152k strings) could
+throw `OutOfMemoryError` on a low-RAM phone, and because that is an `Error` (not
+`Exception`) it escaped, rejected `listModels`, and the UI cleared the list.
+Fixes in this build:
+
+- `GgufInfo.kt`: metadata parse is best-effort; magic+version decide validity;
+  large arrays are skipped without allocating; `Throwable` is caught.
+- `RajAINativePlugin.kt`: `listModels()` isolates each file; download/import
+  validate by **magic only**, so a good GGUF is never deleted.
+
+This procedure specifically verifies those fixes on real hardware.
+
+## Artifact under test
+
+| Field | Value |
+| ----- | ----- |
+| APK | `downloads/raj-ai-debug.apk` |
+| SHA-256 | `af8057ed0d4cf908cd09f0ecef3c146d410436c25bf783b047ef802e30ac1f06` |
+| Package | `com.amishraj.rajai` |
+| Model | Qwen2.5 0.5B Instruct Q4_K_M — 397,808,192 bytes |
+| URL | `https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` |
+| Native log tag | `RajAINative` |
+| App-private model dir | `/data/data/com.amishraj.rajai/files/models/` |
+
+## Prerequisites
+
+1. **Install ADB** on a PC (or use Android Studio → Logcat). USB-debugging ON on
+   the phone (Settings → About phone → tap Build number 7× → Developer options →
+   USB debugging).
+2. Connect phone by USB, accept the "Allow USB debugging" prompt, then confirm:
+   ```
+   adb devices          # must list the V2207 as "device"
+   ```
+3. Keep the phone **charging** and **screen on** during download (vivo may kill
+   background work; also disable battery optimization for RAJ AI in
+   Settings → Battery → RAJ AI → Allow background activity).
+4. Free storage ≥ 2 GB (Settings → Storage). Confirm: `adb shell df -h /data`.
+
+## Steps (record evidence for each)
+
+**1. Install & startup**
+```
+adb install -r downloads/raj-ai-debug.apk
+adb shell am start -n com.amishraj.rajai/.MainActivity
+adb logcat -c && adb logcat | grep -iE "RajAINative|rajai|AndroidRuntime|FATAL"
+```
+- [ ] App launches to the chat screen, no crash dialog.
+- [ ] Logcat shows **no** `FATAL EXCEPTION` / `AndroidRuntime`.
+- Evidence: paste first ~40 logcat lines after launch.
+
+**2. Download the Qwen model**
+- In app → Settings/Models → "Download models" catalog → **Qwen2.5 0.5B Instruct**
+  → Download. (Or paste the URL above into the manual-URL download box.)
+- [ ] Progress advances 0→100%.
+- [ ] At 100% the model appears under **Installed models** (this is the bug
+      being fixed — it must NOT disappear).
+- Evidence: screenshot at 100% + `adb shell ls -l /data/data/com.amishraj.rajai/files/models/`
+  (debug build is debuggable, so `run-as` also works:
+  `adb shell run-as com.amishraj.rajai ls -l files/models/`).
+
+**3. Confirm 100% / file size**
+```
+adb shell run-as com.amishraj.rajai ls -l files/models/
+```
+- [ ] File exists, size **exactly 397,808,192** bytes (or the renamed copy with
+      the same size), name ends `.gguf`.
+
+**4. GGUF integrity & metadata parsing**
+```
+adb shell run-as com.amishraj.rajai head -c 4 files/models/<name>.gguf   # "GGUF"
+```
+- [ ] First 4 bytes are `GGUF`.
+- [ ] In the model card, architecture shows **qwen2**, quantization **Q4_K_M**,
+      context **32768** (metadata parsed OK). If metadata is partial the card
+      still lists the model (best-effort fix) — note it.
+- Evidence: screenshot of the model card + the `head` output.
+
+**5. Import into Installed Models**
+- If you downloaded via catalog it is already installed; otherwise use
+  **Import GGUF model** and pick the file. Then pull-to-refresh / reopen the
+  Models screen.
+- [ ] Model listed under **Installed models** with correct size.
+
+**6. Force-close and restart**
+```
+adb shell am force-stop com.amishraj.rajai
+adb shell am start -n com.amishraj.rajai/.MainActivity
+```
+- [ ] App restarts cleanly.
+
+**7. Persistence after restart**
+- Go to Models → Installed models.
+- [ ] The Qwen model is **still listed** after restart (persistence + no
+      disappearing-model regression).
+- Evidence: screenshot post-restart + `run-as ... ls -l files/models/`.
+
+**8. Load & offline inference**
+```
+adb logcat -c && adb logcat | grep -iE "RajAINative|llama|memory|OOM"
+```
+- Load the model; send: "Explain photosynthesis in two sentences."
+- [ ] Model loads (logcat `Model loaded successfully`), no `INSUFFICIENT_MEMORY`.
+- [ ] A coherent answer streams token-by-token.
+- [ ] Per-message stats show tok/s > 0.
+- Evidence: screenshot of reply + logcat load lines + `adb shell dumpsys meminfo com.amishraj.rajai | grep TOTAL`.
+
+**9. Airplane mode inference**
+- Enable Airplane mode (or `adb shell svc wifi disable; adb shell svc data disable`).
+- Send another prompt.
+- [ ] Answer still generates fully with no network.
+- Evidence: screenshot showing airplane icon + reply.
+
+**10. Log audit**
+```
+adb logcat -d | grep -iE "FATAL|AndroidRuntime|OutOfMemory|RajAINative|NativeBridge|LOAD_FAILED|DOWNLOAD_FAILED"
+```
+- [ ] No `FATAL`, no `OutOfMemoryError`, no `listModels` rejection, no native
+      bridge errors, no model-load failures during steps 1–9.
+- Evidence: paste filtered logcat (whole session) here.
+
+## Results table (fill from device)
+
+| Check | Result | Evidence |
+| ----- | ------ | -------- |
+| 1 Install + startup | | |
+| 2 Download reaches 100% | | |
+| 2 Model stays in Installed Models | | |
+| 3 File size = 397,808,192 B | | |
+| 4 Magic = GGUF | | |
+| 4 Metadata parsed (qwen2/Q4_K_M/32768) | | |
+| 5 Imported into Installed Models | | |
+| 6 Force-close + restart OK | | |
+| 7 Persists after restart | | |
+| 8 Load + offline inference | | |
+| 9 Airplane-mode inference | | |
+| 10 No crashes / OOM / bridge errors | | |
+
+**Overall verdict:** NOT EXECUTED (blocked: no device in build sandbox). Fill in
+from the Vivo V2207; only then mark DEVICE VERIFIED.
