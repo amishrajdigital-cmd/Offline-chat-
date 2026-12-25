@@ -19,6 +19,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.logging.Logger
 
 /**
  * RajAINative — Capacitor bridge for on-device llama.cpp inference.
@@ -38,6 +39,7 @@ class RajAINativePlugin : Plugin() {
         private const val MODELS_DIR = "models"
         private const val MAX_CONTEXT = 8192
         private const val MIN_CONTEXT = 256
+        private val logger = Logger.getLogger(RajAINativePlugin::class.java.name)
     }
 
     private val executor = Executors.newSingleThreadExecutor()
@@ -293,6 +295,10 @@ class RajAINativePlugin : Plugin() {
                 val imported = importUri(uri)
                 onMain { call.resolve(imported) }
             } catch (err: Exception) {
+                logger.warning(
+                    "SAF import failed scheme=${uri.scheme} type=${err.javaClass.simpleName} " +
+                        "message=${err.message ?: "(no message)"}"
+                )
                 onMain { call.reject(err.message ?: "Import failed", "IMPORT_FAILED") }
             }
         }
@@ -306,14 +312,15 @@ class RajAINativePlugin : Plugin() {
         val targetName = if (safeName.endsWith(".gguf")) safeName else "$safeName.gguf"
 
         val temp = File(context.cacheDir, "import-${System.currentTimeMillis()}.part")
+        var received = 0L
         resolver.openInputStream(uri)?.use { input ->
             temp.outputStream().use { out ->
                 val buffer = ByteArray(1 shl 20)
-                var received = 0L
                 var lastEmit = 0L
                 while (true) {
                     val read = input.read(buffer)
-                    if (read <= 0) break
+                    if (read < 0) break
+                    if (read == 0) continue
                     out.write(buffer, 0, read)
                     received += read
                     if (received - lastEmit >= 2L * MIB) {
@@ -325,6 +332,18 @@ class RajAINativePlugin : Plugin() {
                 }
             }
         } ?: throw IllegalStateException("Could not open selected file")
+
+        val stagedLength = temp.length()
+        logger.info(
+            "SAF import staged name=$targetName scheme=${uri.scheme} bytesRead=$received " +
+                "fileLength=$stagedLength readable=${temp.canRead()}"
+        )
+        if (!temp.isFile || !temp.canRead() || stagedLength != received) {
+            temp.delete()
+            throw IllegalStateException(
+                "Imported file copy mismatch (bytes read=$received, file size=$stagedLength)"
+            )
+        }
 
         // Validate by magic only; metadata is a best-effort UI hint, not a
         // reason to reject a structurally valid GGUF the user selected.

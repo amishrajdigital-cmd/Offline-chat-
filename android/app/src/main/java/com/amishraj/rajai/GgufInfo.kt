@@ -2,10 +2,13 @@ package com.amishraj.rajai
 
 import java.io.BufferedInputStream
 import java.io.DataInputStream
+import java.io.FilterInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.RandomAccessFile
+import java.util.logging.Logger
 
 /**
  * Minimal, dependency-free GGUF header/metadata reader.
@@ -24,6 +27,7 @@ import java.io.RandomAccessFile
 object GgufInfo {
 
     const val MAGIC = "GGUF"
+    private val logger = Logger.getLogger(GgufInfo::class.java.name)
 
     data class Info(
         val valid: Boolean,
@@ -55,24 +59,41 @@ object GgufInfo {
 
     fun read(file: File): Info {
         if (!file.exists() || !file.isFile) return Info(false, error = "File not found")
-        if (file.length() < 32) return Info(false, error = "File too small to be a GGUF model")
+        if (file.length() < 32) {
+            logFailure(file, 0, IOException("File too small to be a GGUF model"))
+            return Info(false, error = "File too small to be a GGUF model")
+        }
 
+        var counting: CountingInputStream? = null
         try {
             FileInputStream(file).use { raw ->
-                val input = DataInputStream(BufferedInputStream(raw, 1 shl 16))
+                val stream = CountingInputStream(BufferedInputStream(raw, 1 shl 16))
+                counting = stream
+                val input = DataInputStream(stream)
                 val magic = ByteArray(4)
                 input.readFully(magic)
                 if (String(magic, Charsets.US_ASCII) != MAGIC) {
+                    logFailure(file, stream.position, IOException("Not a GGUF file (bad magic)"))
                     return Info(false, error = "Not a GGUF file (bad magic)")
                 }
                 val version = readUInt32(input)
                 if (version !in 1..3) {
+                    logFailure(file, stream.position, IOException("Unsupported GGUF version $version"))
                     return Info(false, error = "Unsupported GGUF version $version")
                 }
                 // v1 uses 32-bit counts; v2/v3 use 64-bit counts (all little-endian).
                 val tensorCount = readCount(input, version)
                 val kvCount = readCount(input, version)
+                logger.info(
+                    "GGUF header file=${file.name} magic=$MAGIC version=$version tensors=$tensorCount " +
+                        "metadataCount=$kvCount offset=${stream.position} size=${file.length()}"
+                )
                 if (kvCount < 0 || kvCount > 1_000_000) {
+                    logFailure(
+                        file,
+                        stream.position,
+                        IllegalArgumentException("Corrupt metadata: kvCount=$kvCount, tensorCount=$tensorCount, version=$version")
+                    )
                     return Info(false, version, tensorCount, kvCount, error = "Corrupt metadata")
                 }
 
@@ -89,6 +110,7 @@ object GgufInfo {
                         values[key] = readValue(input, version, type)
                     } catch (e: Throwable) {
                         // Truncated / exotic metadata: stop reading but stay valid.
+                        logFailure(file, stream.position, e)
                         parsedAll = false
                         break
                     }
@@ -120,12 +142,21 @@ object GgufInfo {
                 )
             }
         } catch (e: IOException) {
+            logFailure(file, counting?.position ?: 0, e)
             return Info(false, error = "Failed to read GGUF header: ${e.message}")
         } catch (e: Throwable) {
             // Includes OutOfMemoryError / StackOverflowError: never let a metadata
             // problem crash model listing or discard a valid model.
+            logFailure(file, counting?.position ?: 0, e)
             return Info(false, error = "Could not read GGUF metadata: ${e.message ?: e.javaClass.simpleName}")
         }
+    }
+
+    private fun logFailure(file: File, offset: Long, error: Throwable) {
+        logger.warning(
+            "GGUF parse failure file=${file.name} offset=$offset size=${file.length()} " +
+                "type=${error.javaClass.simpleName} message=${error.message ?: "(no message)"}"
+        )
     }
 
     /** Rough peak-RAM estimate in bytes for loading this model at [contextSize]. */
@@ -265,5 +296,28 @@ object GgufInfo {
         val low = readUInt32(input).toLong() and 0xffffffffL
         val high = readUInt32(input).toLong() and 0xffffffffL
         return low or (high shl 32)
+    }
+
+    private class CountingInputStream(input: InputStream) : FilterInputStream(input) {
+        var position: Long = 0
+            private set
+
+        override fun read(): Int {
+            val value = super.read()
+            if (value >= 0) position++
+            return value
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            val read = super.read(buffer, offset, length)
+            if (read > 0) position += read
+            return read
+        }
+
+        override fun skip(count: Long): Long {
+            val skipped = super.skip(count)
+            if (skipped > 0) position += skipped
+            return skipped
+        }
     }
 }
