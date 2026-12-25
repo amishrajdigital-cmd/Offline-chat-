@@ -12,7 +12,14 @@ import java.io.RandomAccessFile
  *
  * It parses the magic, version and key/value metadata block only (tensor info
  * is skipped), which is all we need for compatibility and memory estimates.
- * Supports GGUF v1 (32-bit lengths) and v2/v3 (64-bit lengths).
+ *
+ * IMPORTANT: the GGUF format is entirely LITTLE-ENDIAN. Java's
+ * [DataInputStream] readers (readLong/readInt/readShort/readFloat/...) are
+ * BIG-ENDIAN, so we never use them for multi-byte values. Every integer is
+ * decoded little-endian here. Using readLong() for the v2/v3 counts misreads
+ * e.g. a kvCount of 26 as 0x1a00000000000000 and reports "Corrupt metadata".
+ *
+ * Supported: GGUF v1 (32-bit lengths) and v2/v3 (64-bit lengths).
  */
 object GgufInfo {
 
@@ -62,6 +69,7 @@ object GgufInfo {
                 if (version !in 1..3) {
                     return Info(false, error = "Unsupported GGUF version $version")
                 }
+                // v1 uses 32-bit counts; v2/v3 use 64-bit counts (all little-endian).
                 val tensorCount = readCount(input, version)
                 val kvCount = readCount(input, version)
                 if (kvCount < 0 || kvCount > 1_000_000) {
@@ -155,14 +163,18 @@ object GgufInfo {
         }
     }
 
+    /* ------------------------------------------------------------------ */
+    /* Little-endian value decoding                                       */
+    /* ------------------------------------------------------------------ */
+
     private fun readValue(input: DataInputStream, version: Int, type: Int): Any? = when (type) {
         0 -> input.readUnsignedByte().toLong()
         1 -> input.readByte().toLong()
-        2 -> input.readUnsignedShort().toLong()
-        3 -> input.readShort().toLong()
-        4 -> readUInt32(input).toLong()
-        5 -> input.readInt().toLong()
-        6 -> input.readFloat()
+        2 -> readUInt16(input).toLong()
+        3 -> readInt16(input).toLong()
+        4 -> readUInt32(input).toLong() and 0xffffffffL
+        5 -> readUInt32(input).toLong() // int32, sign-extended
+        6 -> Float.fromBits(readUInt32(input))
         7 -> input.readUnsignedByte() != 0
         8 -> readString(input, version)
         9 -> {
@@ -175,16 +187,17 @@ object GgufInfo {
             for (i in 0 until length) skipValue(input, version, elementType)
             null
         }
-        10 -> input.readLong()
-        11 -> input.readLong()
-        12 -> input.readDouble()
+        10 -> readUInt64(input)  // uint64
+        11 -> readUInt64(input)  // int64 (same bit pattern)
+        12 -> Double.fromBits(readUInt64(input))
         else -> throw IOException("Unknown GGUF value type $type")
     }
 
     /**
      * Advances the stream past a value of [type] without materialising it.
      * Used for array elements (and nested arrays) so large vocabularies do not
-     * allocate hundreds of thousands of strings.
+     * allocate hundreds of thousands of strings. Fixed-width skips are
+     * endian-agnostic.
      */
     private fun skipValue(input: DataInputStream, version: Int, type: Int) {
         when (type) {
@@ -228,8 +241,17 @@ object GgufInfo {
         return String(bytes, Charsets.UTF_8)
     }
 
+    /** v1 counts/lengths are uint32; v2/v3 are uint64. All little-endian. */
     private fun readCount(input: DataInputStream, version: Int): Long =
-        if (version == 1) readUInt32(input).toLong() else input.readLong()
+        if (version == 1) (readUInt32(input).toLong() and 0xffffffffL) else readUInt64(input)
+
+    private fun readUInt16(input: DataInputStream): Int {
+        val b0 = input.readUnsignedByte()
+        val b1 = input.readUnsignedByte()
+        return b0 or (b1 shl 8)
+    }
+
+    private fun readInt16(input: DataInputStream): Short = readUInt16(input).toShort()
 
     private fun readUInt32(input: DataInputStream): Int {
         val b0 = input.readUnsignedByte()
@@ -237,5 +259,11 @@ object GgufInfo {
         val b2 = input.readUnsignedByte()
         val b3 = input.readUnsignedByte()
         return (b0) or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
+    }
+
+    private fun readUInt64(input: DataInputStream): Long {
+        val low = readUInt32(input).toLong() and 0xffffffffL
+        val high = readUInt32(input).toLong() and 0xffffffffL
+        return low or (high shl 32)
     }
 }

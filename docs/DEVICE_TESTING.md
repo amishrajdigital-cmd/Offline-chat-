@@ -28,12 +28,12 @@ hardware verification.
 | Field | Value |
 | ----- | ----- |
 | Path | `downloads/raj-ai-debug.apk` (copy of `android/app/build/outputs/apk/debug/app-debug.apk`) |
-| Size | 10,995,151 bytes (~10.5 MiB) |
-| **SHA-256** | `af8057ed0d4cf908cd09f0ecef3c146d410436c25bf783b047ef802e30ac1f06` |
+| Size | 10,927,190 bytes (~10.4 MiB) |
+| **SHA-256** | `404b2bc286a02fc70e558470da2d892e6a525feb1be0b0d3176be831ef711523` |
 | Package | `com.amishraj.rajai` (versionCode 2, versionName 2.0) |
 | minSdk / targetSdk | 24 / 36 |
 | Native ABI | `arm64-v8a` only |
-| Bundled lib | `lib/arm64-v8a/librajai_llama.so` (6,716,024 B, SHA-256 `dddb94160b50d99a6adc5d235a289367be9dfacc6e61221e2076d4692168a1e4`) |
+| Bundled lib | `lib/arm64-v8a/librajai_llama.so` (6,716,024 B, SHA-256 `4ff386af4c48155c638c80a990e7ae2c22d5f801aae7a3992c372d2cb2a7be48`) |
 | Signature | APK Signature Scheme **v2**, `apksigner verify` → OK |
 | Permissions | `INTERNET`, `ACCESS_NETWORK_STATE` (+ generated `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`) |
 | ELF | ELF64 AArch64, PIE, stripped; needs only `libandroid/liblog/libm/libdl/libc` |
@@ -58,7 +58,8 @@ Because there is no KVM and no device, and the shipped `.so` is `arm64-v8a` only
 | Web assets bundled | **PASS** | 49 `assets/public/*` files incl. `index.html`, `src/main.js`, `sw.js` |
 | No GGUF shipped in APK | **PASS** | `unzip -Z1 \| grep .gguf` → 0 |
 | Real GGUF inference (host, same llama.cpp v1.1.1 + same prompt/sampling path) | **PASS** | host build generated 11 real tokens from `SmolLM2-135M-Instruct-Q4_K_M.gguf`, exit 0 |
-| Web/JS unit tests | **PASS** | `npm test` → 46/46 |
+| GGUF parser unit tests (JVM) | **PASS** | `./gradlew :app:testDebugUnitTest` → `GgufInfoTest` 16/16 (v1/v2/v3, real Qwen header, little-endian uint64, large+nested arrays, corrupt/truncated) |
+| Web/JS unit tests | **PASS** | `npm test` → 50/50 |
 | Web production build | **PASS** | `npm run build` |
 | Web server root + health | **PASS** | `GET /` and `/api/health` → 200 |
 
@@ -149,16 +150,27 @@ evidence. Nothing is pre-marked as passing.
 
 ## What changed in this build (why re-test)
 
-The previous build could make a fully-downloaded Qwen model *disappear* from
-Installed Models: parsing Qwen's huge tokenizer metadata (~152k strings) could
-throw `OutOfMemoryError` on a low-RAM phone, and because that is an `Error` (not
-`Exception`) it escaped, rejected `listModels`, and the UI cleared the list.
-Fixes in this build:
+**Primary fix — little-endian GGUF decoding.** The Android parser used
+`DataInputStream.readLong()` for the GGUF v2/v3 counts. `DataInputStream` is
+**big-endian**, but GGUF is **little-endian**. For the official Qwen file the
+header bytes are `kvCount = 1a 00 00 00 00 00 00 00` (26). Big-endian decoding
+produced `0x1a00000000000000 ≈ 1.87×10¹⁸`, which failed the sanity check and
+returned **"Corrupt metadata"** — the exact import error. All multi-byte reads
+(`readCount`, int16/uint16, int32/uint32, int64/uint64, float, double) are now
+little-endian; v1 stays 32-bit, v2/v3 use 64-bit lengths.
+
+**Secondary fixes (low-RAM safety):**
 
 - `GgufInfo.kt`: metadata parse is best-effort; magic+version decide validity;
-  large arrays are skipped without allocating; `Throwable` is caught.
-- `RajAINativePlugin.kt`: `listModels()` isolates each file; download/import
-  validate by **magic only**, so a good GGUF is never deleted.
+  large arrays (e.g. the ~150k-token vocab) are skipped without allocating;
+  `Throwable` is caught so `OutOfMemoryError` can never discard a model.
+- `RajAINativePlugin.kt`: `listModels()` isolates each file in `try/catch`;
+  download/import validate by **magic only**, so a good GGUF is never deleted
+  because optional metadata failed to parse.
+
+Regression coverage: `android/app/src/test/java/com/amishraj/rajai/GgufInfoTest.kt`
+(16 JVM tests) includes the **real 256-byte Qwen2.5-0.5B Q4_K_M header** and
+asserts `tensorCount = 291`, `kvCount = 26`, `architecture = qwen2`.
 
 This procedure specifically verifies those fixes on real hardware.
 
@@ -167,10 +179,10 @@ This procedure specifically verifies those fixes on real hardware.
 | Field | Value |
 | ----- | ----- |
 | APK | `downloads/raj-ai-debug.apk` |
-| SHA-256 | `af8057ed0d4cf908cd09f0ecef3c146d410436c25bf783b047ef802e30ac1f06` |
+| SHA-256 | `404b2bc286a02fc70e558470da2d892e6a525feb1be0b0d3176be831ef711523` |
 | Package | `com.amishraj.rajai` |
-| Model | Qwen2.5 0.5B Instruct Q4_K_M — 397,808,192 bytes |
-| URL | `https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` |
+| Model | Qwen2.5 0.5B Instruct Q4_K_M — 491,400,032 bytes |
+| URL | `https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf` |
 | Native log tag | `RajAINative` |
 | App-private model dir | `/data/data/com.amishraj.rajai/files/models/` |
 
@@ -214,7 +226,7 @@ adb logcat -c && adb logcat | grep -iE "RajAINative|rajai|AndroidRuntime|FATAL"
 ```
 adb shell run-as com.amishraj.rajai ls -l files/models/
 ```
-- [ ] File exists, size **exactly 397,808,192** bytes (or the renamed copy with
+- [ ] File exists, size **exactly 491,400,032** bytes (or the renamed copy with
       the same size), name ends `.gguf`.
 
 **4. GGUF integrity & metadata parsing**
@@ -277,7 +289,7 @@ adb logcat -d | grep -iE "FATAL|AndroidRuntime|OutOfMemory|RajAINative|NativeBri
 | 1 Install + startup | | |
 | 2 Download reaches 100% | | |
 | 2 Model stays in Installed Models | | |
-| 3 File size = 397,808,192 B | | |
+| 3 File size = 491,400,032 B | | |
 | 4 Magic = GGUF | | |
 | 4 Metadata parsed (qwen2/Q4_K_M/32768) | | |
 | 5 Imported into Installed Models | | |
