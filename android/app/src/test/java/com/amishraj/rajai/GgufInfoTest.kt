@@ -8,6 +8,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.util.Base64
+import java.util.logging.Handler
+import java.util.logging.LogRecord
+import java.util.logging.Logger
 
 /**
  * JVM unit tests for [GgufInfo]. These run on the host (`gradlew testDebugUnitTest`)
@@ -275,6 +278,31 @@ class GgufInfoTest {
         val info = parse(gguf(3, 1, 2_000_000, ByteArray(0)))
         assertFalse(info.valid)
         assertTrue(info.error!!.contains("Corrupt", ignoreCase = true))
+    }
+
+    @Test
+    fun corruptMetadataDiagnosticIncludesExceptionTypeAndByteOffset() {
+        val messages = mutableListOf<String>()
+        val logger = Logger.getLogger(GgufInfo::class.java.name)
+        val handler = object : Handler() {
+            override fun publish(record: LogRecord) {
+                messages += record.message
+            }
+            override fun flush() = Unit
+            override fun close() = Unit
+        }
+        logger.addHandler(handler)
+        try {
+            val info = parse(gguf(3, 1, 2_000_000, ByteArray(0)))
+            assertFalse(info.valid)
+            assertTrue(messages.any {
+                it.contains("type=IllegalArgumentException") &&
+                    it.contains("offset=24") &&
+                    it.contains("kvCount=2000000")
+            })
+        } finally {
+            logger.removeHandler(handler)
+        }
     }
 
     @Test
